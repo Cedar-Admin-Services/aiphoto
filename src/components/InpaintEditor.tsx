@@ -194,6 +194,8 @@ export function InpaintEditor() {
     open.current = true;
     return () => {
       open.current = false;
+      segmenter.current?.dispose();
+      segmenter.current = null;
     };
   }, []);
   useEffect(() => {

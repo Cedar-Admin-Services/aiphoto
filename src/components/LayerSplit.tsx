@@ -187,6 +187,8 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
     })();
     return () => {
       gone = true;
+      segmenter.current?.dispose();
+      segmenter.current = null;
     };
   }, [src, mw, mh]);
 

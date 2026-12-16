@@ -78,38 +78,90 @@ export interface SamResult {
   iou: number[];
 }
 
+/** The two ONNX sessions, shared by every Segmenter of the page. */
+interface Sessions {
+  o: typeof Ort;
+  enc: Ort.InferenceSession;
+  dec: Ort.InferenceSession;
+  device: string;
+  /** Runs one model call at a time: an ORT session must not run twice at once. */
+  exclusive: <T>(f: () => Promise<T>) => Promise<T>;
+}
+
+/** One set of sessions per page, by `webgpu`. Before, every editor that opened created new
+ * sessions and never released them: their WebGPU buffers and WASM heap stayed allocated, and after
+ * enough images the page grew past WebKit's limit (19.3 GB, killed; Linux, Kokon 0.13.2, 2026-12-16). */
+const shared = new Map<boolean, Promise<Sessions>>();
+
+function sessions(at: (file: string) => string, webgpu: boolean): Promise<Sessions> {
+  let p = shared.get(webgpu);
+  if (!p) {
+    p = createSessions(at, webgpu);
+    // A failed load is not kept: the next Select tries again.
+    p.catch(() => shared.get(webgpu) === p && shared.delete(webgpu));
+    shared.set(webgpu, p);
+  }
+  return p;
+}
+
+async function createSessions(at: (file: string) => string, webgpu: boolean): Promise<Sessions> {
+  const o = await loadOrt();
+  o.env.logLevel = "error";
+  // WebGPU when the webview has it, else WASM (one thread: the page is not cross-origin isolated).
+  let enc: Ort.InferenceSession | null = null;
+  let device = "wasm";
+  if (webgpu && "gpu" in navigator) {
+    try {
+      enc = await o.InferenceSession.create(at(ENCODER), { executionProviders: ["webgpu"] });
+      device = "webgpu";
+    } catch {
+      enc = null;
+    }
+  }
+  enc ??= await o.InferenceSession.create(at(ENCODER), { executionProviders: ["wasm"] });
+  let dec: Ort.InferenceSession;
+  try {
+    dec = await o.InferenceSession.create(at(DECODER), { executionProviders: ["wasm"] });
+  } catch (e) {
+    await enc.release().catch(() => {});
+    throw e;
+  }
+  let tail: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(f: () => Promise<T>): Promise<T> => {
+    const r = tail.then(f);
+    tail = r.catch(() => {});
+    return r;
+  };
+  return { o, enc, dec, device, exclusive };
+}
+
+/** Releases the shared sessions (tests; a page that is done with selection for good). */
+export async function releaseSamSessions() {
+  const all = [...shared.values()];
+  shared.clear();
+  for (const p of all) {
+    const s = await p.catch(() => null);
+    if (s) await s.exclusive(async () => Promise.all([s.enc.release(), s.dec.release()]));
+  }
+}
+
 export class Segmenter {
   private emb: Ort.Tensor | null = null;
   private scale = 1;
 
-  private constructor(
-    private o: typeof Ort,
-    private enc: Ort.InferenceSession,
-    private dec: Ort.InferenceSession,
-    /** The execution provider the encoder runs on. */
-    readonly device: string,
-  ) {}
+  private constructor(private s: Sessions) {}
 
-  /** Null when the model files could not be had (no service copy, the download failed). */
+  /** The execution provider the encoder runs on. */
+  get device(): string {
+    return this.s.device;
+  }
+
+  /** Null when the model files could not be had (no service copy, the download failed). Every
+   * Segmenter shares the page's sessions; each keeps its own image's encoding. */
   static async load(webgpu = true, onProgress?: (pct: number) => void): Promise<Segmenter | null> {
     const at = await modelUrls(onProgress);
     if (!at) return null;
-    const o = await loadOrt();
-    o.env.logLevel = "error";
-    // WebGPU when the webview has it, else WASM (one thread: the page is not cross-origin isolated).
-    let enc: Ort.InferenceSession | null = null;
-    let device = "wasm";
-    if (webgpu && "gpu" in navigator) {
-      try {
-        enc = await o.InferenceSession.create(at(ENCODER), { executionProviders: ["webgpu"] });
-        device = "webgpu";
-      } catch {
-        enc = null;
-      }
-    }
-    enc ??= await o.InferenceSession.create(at(ENCODER), { executionProviders: ["wasm"] });
-    const dec = await o.InferenceSession.create(at(DECODER), { executionProviders: ["wasm"] });
-    return new Segmenter(o, enc, dec, device);
+    return new Segmenter(await sessions(at, webgpu));
   }
 
   /** Encodes `img` (any size); clicks are then in the coordinates of a `w`×`h` mask of it. */
@@ -130,8 +182,16 @@ export class Segmenter {
       x[j + 1] = px[i + 1];
       x[j + 2] = px[i + 2];
     }
-    const out = await this.enc.run({ input_image: new this.o.Tensor("float32", x, [rh, rw, 3]) });
+    const { o, enc, exclusive } = this.s;
+    const out = await exclusive(() => enc.run({ input_image: new o.Tensor("float32", x, [rh, rw, 3]) }));
+    this.emb?.dispose();
     this.emb = out.image_embeddings;
+  }
+
+  /** Lets go of this image's encoding (the shared sessions stay loaded for the next image). */
+  dispose() {
+    this.emb?.dispose();
+    this.emb = null;
   }
 
   /** `points` in mask px (`w`×`h`, the size passed to `encode`); label 1 = object, 0 = not.
@@ -149,15 +209,19 @@ export class Segmenter {
       labels[i] = p.label;
     });
     if (!box) labels[n - 1] = -1; // padding point: no box
-    const T = this.o.Tensor;
-    const out = await this.dec.run({
-      image_embeddings: this.emb,
-      point_coords: new T("float32", coords, [1, n, 2]),
-      point_labels: new T("float32", labels, [1, n]),
-      mask_input: new T("float32", new Float32Array(256 * 256), [1, 1, 256, 256]),
-      has_mask_input: new T("float32", new Float32Array([0]), [1]),
-      orig_im_size: new T("float32", new Float32Array([h, w]), [2]),
-    });
+    const { o, dec, exclusive } = this.s;
+    const T = o.Tensor;
+    const emb = this.emb;
+    const out = await exclusive(() =>
+      dec.run({
+        image_embeddings: emb,
+        point_coords: new T("float32", coords, [1, n, 2]),
+        point_labels: new T("float32", labels, [1, n]),
+        mask_input: new T("float32", new Float32Array(256 * 256), [1, 1, 256, 256]),
+        has_mask_input: new T("float32", new Float32Array([0]), [1]),
+        orig_im_size: new T("float32", new Float32Array([h, w]), [2]),
+      }),
+    );
     const m = out.masks;
     const [, k, mh, mw] = m.dims as number[];
     if (mw !== w || mh !== h) throw new Error(`mask size ${mw}x${mh}, expected ${w}x${h}`);
