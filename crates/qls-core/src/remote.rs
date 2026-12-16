@@ -271,6 +271,9 @@ pub fn browser_allowed(method: &str, path: &str) -> bool {
         ("GET", ["projects", _, "records"]) => true,
         ("GET", ["luts", _, "preview"]) => true,
         ("GET" | "POST", ["matte"]) | ("POST", ["matte", "download" | "cancel"]) => true,
+        // The selection model (two pinned files, run in the page): refused before, so Select never
+        // worked in a browser ("could not be downloaded", 2026-12-16).
+        ("GET", ["segment"] | ["segment", "models", _]) | ("POST", ["segment", "download"]) => true,
         ("GET" | "PUT" | "DELETE", ["projects", _]) => true,
         ("PUT", ["config"]) => true,
         ("POST", ["setup", "install" | "gpu"] | ["setup", "install", "cancel"]) => true,
@@ -463,6 +466,9 @@ mod tests {
             ("GET", "/projects"),
             ("PUT", "/projects/abc"),
             ("POST", "/projects/import"),
+            ("GET", "/segment"),
+            ("GET", "/segment/models/mobile_sam_image_encoder.onnx"),
+            ("POST", "/segment/download"),
         ] {
             assert!(browser_allowed(m, p), "{m} {p}");
         }
@@ -485,6 +491,8 @@ mod tests {
             ("GET", "/gallery/a/b/c"),
             ("POST", "/gallery/abc/preview"),
             ("PUT", "/projects/abc/records"),
+            ("GET", "/segment/models/a/b"),
+            ("DELETE", "/segment"),
         ] {
             assert!(!browser_allowed(m, p), "{m} {p}");
         }
