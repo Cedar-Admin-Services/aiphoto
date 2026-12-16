@@ -286,6 +286,7 @@ async fn run(args: Vec<String>) {
     let addr = listener.local_addr().unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], port)));
     let port = addr.port();
 
+    qls_core::hf::load_token(&data_dir());
     let engine = match Engine::new(cfg, &dir) {
         Ok(e) => e,
         Err(e) => {

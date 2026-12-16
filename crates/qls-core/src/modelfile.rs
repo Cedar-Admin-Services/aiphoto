@@ -74,6 +74,12 @@ pub struct FileInfo {
     pub problem: Option<String>,
     /// Usable, but probably not what the user wants (e.g. the base model instead of Turbo).
     pub warning: Option<String>,
+    /// Another model family the file belongs to ([`crate::config::IDEOGRAM_46`]), not usable with Qwen-Image.
+    #[serde(skip)]
+    pub family: Option<&'static str>,
+    /// A VAE's latent channels, when its decoder says.
+    #[serde(skip)]
+    pub vae_latent: Option<u64>,
 }
 
 /// Kokon always runs 8 steps at CFG 1, made for Turbo. Base 2.1 files can't be told from Turbo
@@ -191,7 +197,7 @@ fn inspect_with(path: &Path, base_files: &[(u64, &str)]) -> std::io::Result<File
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file"));
     }
     let size = meta.len();
-    let mut info = FileInfo { path: path.to_path_buf(), size, role: None, compatible: false, has_vision: false, weights: String::new(), official: false, problem: None, warning: None };
+    let mut info = FileInfo { path: path.to_path_buf(), size, role: None, compatible: false, has_vision: false, weights: String::new(), official: false, problem: None, warning: None, family: None, vae_latent: None };
     let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     let parsed = match ext {
@@ -254,7 +260,21 @@ fn classify(t: &[Tensor], meta: &HashMap<String, String>, file_name: &str, info:
     let contains = |s: &str| t.iter().any(|x| x.name.contains(s));
     let find = |s: &str| t.iter().find(|x| x.name.ends_with(s));
 
-    // Diffusion model.
+    // Diffusion model. Ideogram 4 (the engine detects it by its image indicator); 4.6 adds
+    // the reference-image layers.
+    if ends("embed_image_indicator.weight") && contains("llm_cond_proj") {
+        info.role = Some(Role::Diffusion);
+        if contains("ref_latent_proj") {
+            info.family = Some(crate::config::IDEOGRAM_46);
+            info.problem = Some(
+                "This is Ideogram 4.6. Add it from its Hugging Face link in Settings → Models."
+                    .into(),
+            );
+        } else {
+            info.problem = Some("This is Ideogram 4.0: Kokon runs Ideogram 4.6.".into());
+        }
+        return;
+    }
     if ends("txt_in.text_norm.weight") {
         info.role = Some(Role::Diffusion);
         info.compatible = true;
@@ -274,6 +294,7 @@ fn classify(t: &[Tensor], meta: &HashMap<String, String>, file_name: &str, info:
     // VAE: its post-quantization conv maps the latent to itself.
     if contains("decoder.") && contains("encoder.") {
         info.role = Some(Role::Vae);
+        info.vae_latent = find("decoder.conv_in.weight").and_then(|x| x.shape.get(1).copied());
         let post = t.iter().find(|x| {
             let n = x.name.trim_start_matches("first_stage_model.").trim_start_matches("vae.");
             n == "conv2.weight" || n == "post_quant_conv.weight"
@@ -624,6 +645,31 @@ pub fn official_for(role: Role, preset: &Preset) -> Download {
 
 /// Checks that `path` is a usable Qwen-Image 2.1 `role` file; returns whether a text encoder
 /// carries the vision weights (a file downloaded from Hugging Face, hf.rs).
+/// [`check`] for a file of `model` ([`crate::config::QWEN_IMAGE_21`] or [`crate::config::IDEOGRAM_46`]).
+/// Ideogram 4.6 runs on the FLUX.2 VAE (32 latent channels) and the same Qwen3-VL text encoder.
+pub fn check_for(path: &Path, role: Role, model: &str) -> Result<bool, AppError> {
+    if model != crate::config::IDEOGRAM_46 || role == Role::TextEncoder {
+        return check(path, role);
+    }
+    let info = inspect(path).map_err(|e| AppError::io("read", path, e))?;
+    let bad = |why: &str| {
+        Err(AppError::invalid(format!(
+            "{}: {why} ({}).",
+            role.label(),
+            path.display()
+        )))
+    };
+    match role {
+        Role::Diffusion if info.family == Some(crate::config::IDEOGRAM_46) => Ok(false),
+        Role::Diffusion => bad("not an Ideogram 4.6 model"),
+        Role::Vae if info.role == Some(Role::Vae) && info.vae_latent.is_none_or(|z| z == 32) => {
+            Ok(false)
+        }
+        Role::Vae => bad("not the FLUX.2 VAE Ideogram 4.6 uses"),
+        _ => bad("Ideogram 4.6 has no separate vision file"),
+    }
+}
+
 pub fn check(path: &Path, role: Role) -> Result<bool, AppError> {
     resolve(&Slot::Path(path.to_path_buf()), role, crate::catalog::preset(crate::catalog::DEFAULT_PRESET).unwrap()).map(|(_, vision)| vision)
 }
@@ -959,7 +1005,7 @@ pub(crate) mod tests {
 
     #[test]
     fn diffusion_pick_follows_vram() {
-        let f = |name: &str, gib: u64| FileInfo { path: PathBuf::from(name), size: gib << 30, role: Some(Role::Diffusion), compatible: true, has_vision: false, weights: String::new(), official: false, problem: None, warning: None };
+        let f = |name: &str, gib: u64| FileInfo { path: PathBuf::from(name), size: gib << 30, role: Some(Role::Diffusion), compatible: true, has_vision: false, weights: String::new(), official: false, problem: None, warning: None, family: None, vae_latent: None };
         let files = [f("bf16", 20), f("int8", 10), f("q4", 5)];
         assert_eq!(best(&files, Some(16 * 1024)).diffusion, Some(PathBuf::from("int8")), "the largest that leaves room");
         assert_eq!(best(&files, Some(8 * 1024)).diffusion, Some(PathBuf::from("q4")), "nothing fits: the smallest");

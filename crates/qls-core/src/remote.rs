@@ -340,7 +340,10 @@ pub fn browser_allowed(method: &str, path: &str) -> bool {
         ("PUT", ["config"]) => true,
         ("POST", ["setup", "install" | "gpu"] | ["setup", "install", "cancel"]) => true,
         ("POST", ["models", "use" | "vae" | "dit"]) => true,
-        ("GET" | "POST", ["models", "hf"]) | ("DELETE", ["models", "hf", _]) => true,
+        ("GET" | "POST", ["models", "hf"])
+        | ("DELETE", ["models", "hf", _])
+        | ("PUT", ["models", "hf", "token"])
+        | ("POST", ["models", "hf", "cancel"]) => true,
         ("POST", ["upscalers", _, "download"]) => true,
         ("POST", ["backend", "start" | "stop" | "restart"]) => true,
         ("POST", ["plan" | "jobs" | "inputs" | "examples"] | ["projects", "import"]) => true,

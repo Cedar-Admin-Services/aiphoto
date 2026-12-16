@@ -775,6 +775,16 @@ export function undoTarget(items: { key: string; source: string | null; from: st
 }
 
 /** 1.2 GB, 340 MB, 12 KB (decimal units, like download sizes on Hugging Face and GitHub). */
+/** A link to a whole Hugging Face repository (hf.rs `parse_repo_link`): Kokon picks its files. */
+export function isHfRepoLink(link: string): boolean {
+  const m = link.trim().split(/[?#]/)[0].replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/$/, "");
+  const parts = m.split("/");
+  if (parts[0] !== "huggingface.co" && parts[0] !== "hf.co") return false;
+  const name = /^[A-Za-z0-9._-]+$/;
+  const ok = parts.length === 3 || (parts.length === 5 && parts[3] === "tree");
+  return ok && name.test(parts[1]) && name.test(parts[2]) && !["datasets", "spaces", "models"].includes(parts[1]);
+}
+
 export function formatBytes(n: number): string {
   if (n >= 1e9) {
     const d = n >= 1e10 ? 0 : 1;

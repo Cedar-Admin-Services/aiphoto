@@ -15,7 +15,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::Event as SseEvent},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use futures_util::stream::Stream;
 use qls_core::{
@@ -80,6 +80,8 @@ pub fn router(state: Arc<AppState>, lan: bool) -> Router {
         .route("/models/vae", post(models_improve_vae))
         .route("/models/dit", post(models_new_dit))
         .route("/models/hf", get(models_hf_status).post(models_hf_add))
+        .route("/models/hf/token", put(models_hf_token))
+        .route("/models/hf/cancel", post(models_hf_cancel))
         .route("/models/hf/{id}", delete(models_hf_remove))
         .route("/upscalers", get(list_upscalers))
         .route("/upscalers/{name}/download", post(download_upscaler))
@@ -1745,113 +1747,371 @@ async fn models_new_dit(State(s): St) -> ApiResult<Json<Value>> {
 /// Settings → Models → Add from Hugging Face: the progress of the last model added.
 async fn models_hf_status(State(s): St) -> Json<Value> {
     let add = s.engine.hf_add.lock().unwrap().clone();
-    Json(json!({ "add": add, "install": s.engine.installer.status() }))
+    Json(
+        json!({ "add": add, "install": s.engine.installer.status(), "hasToken": qls_core::hf::has_token() }),
+    )
 }
 
-/// Downloads a model from Hugging Face links (hf.rs) and, once every file is there and checked,
-/// adds it as a model any user can pick. Files without a link are the official ones.
-async fn models_hf_add(State(s): St, Json(b): Json<qls_core::hf::AddRequest>) -> ApiResult<Json<Value>> {
-    use qls_core::hf::{self, HfFile};
-    let name = b.name.trim().to_string();
+#[derive(Deserialize)]
+struct HfTokenBody {
+    token: Option<String>,
+}
+
+/// Saves the admin's Hugging Face token (null deletes it). It is never sent back.
+async fn models_hf_token(State(s): St, Json(b): Json<HfTokenBody>) -> ApiResult<Json<Value>> {
+    qls_core::hf::set_token(&qls_core::config::data_dir(), b.token.as_deref())?;
+    Ok(models_hf_status(State(s)).await)
+}
+
+/// Stops the model being added: its download, or its conversion to GGUF.
+async fn models_hf_cancel(State(s): St) -> Json<Value> {
+    let st = s.engine.hf_add.lock().unwrap().clone();
+    if st.running {
+        s.engine
+            .hf_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if st.stage == "download" {
+            s.engine.installer.cancel();
+        }
+    }
+    models_hf_status(State(s)).await
+}
+
+/// A model being added: what to do once its files are downloaded.
+struct HfJob {
+    official: qls_core::config::ModelProfile,
+    id: String,
+    name: String,
+    model: String,
+    files: Vec<(Role, PathBuf)>,
+    convert: Option<qls_core::hf::ConvertPlan>,
+    links: Vec<String>,
+}
+
+/// Downloads a model from Hugging Face links (hf.rs) and, once every file is there, converted
+/// and checked, adds it as a model any user can pick. Files without a link are the official ones.
+async fn models_hf_add(
+    State(s): St,
+    Json(b): Json<qls_core::hf::AddRequest>,
+) -> ApiResult<Json<Value>> {
+    use qls_core::hf::{self, HfFile, PlannedFile};
+    if s.engine.installer.is_running() || s.engine.hf_add.lock().unwrap().running {
+        return Err(
+            AppError::invalid("A download is already running. Wait for it to finish.").into(),
+        );
+    }
+    let cfg = s.engine.config();
+    let dir = cfg.sdcpp_dir.clone();
+    let official = cfg
+        .profiles
+        .iter()
+        .find(|p| p.id == OFFICIAL_PROFILE_ID)
+        .cloned()
+        .ok_or_else(|| AppError::internal("no official profile"))?;
+    let vram = s.engine.vram_mib();
+    let mut name = b.name.trim().to_string();
+    let link = |l: &Option<String>| {
+        l.as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+    };
+    let (model, files, convert, license, links) =
+        if let Some((repo, revision)) = hf::parse_repo_link(&b.diffusion) {
+            // A repository: Kokon picks its files.
+            let info = hf::repo_info(&repo, &revision).await?;
+        if info.is_gated() && !hf::has_token() {
+            return Err(hf::access_error(403, &repo).into());
+        }
+            let plan = hf::plan_repo(
+                &info,
+                &dir.join(hf::DIR).join(repo.replace('/', "--")),
+                vram,
+            )?;
+            if name.is_empty() {
+                name = plan.name.clone();
+            }
+            // Checks access before anything downloads (a gated model: the token and its license).
+            hf::file_meta(&plan.files[0].file).await?;
+            (
+                plan.model,
+                plan.files,
+                plan.convert,
+                plan.license,
+                vec![b.diffusion.trim().to_string()],
+            )
+        } else {
+            let mut files: Vec<PlannedFile> = Vec::new();
+            let mut links = Vec::new();
+            for (role, l) in [
+                (Role::Diffusion, Some(b.diffusion.clone())),
+                (Role::Vae, b.vae.clone()),
+                (Role::TextEncoder, b.text_encoder.clone()),
+                (Role::VisionProjector, b.vision_projector.clone()),
+            ] {
+                if let Some(l) = link(&l) {
+                    let file = HfFile::parse(&l)?;
+                    let (size, sha256) = hf::file_meta(&file).await?;
+                    let dest = file.dest(&dir);
+                    files.push(PlannedFile {
+                        role,
+                        file,
+                        size,
+                        sha256,
+                        dest,
+                    });
+                    links.push(l);
+                }
+            }
+            // A diffusion model in .safetensors becomes a GGUF the engine loads in less memory.
+            let convert = files
+                .iter()
+                .find(|f| {
+                    f.role == Role::Diffusion
+                        && f.dest
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+                })
+                .map(|f| {
+                    let (quant, quant_args) =
+                        hf::quantization(qls_core::config::QWEN_IMAGE_21, f.size, vram);
+                    let stem = f
+                        .dest
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    hf::ConvertPlan {
+                        input: f.dest.clone(),
+                        sources: vec![f.dest.clone()],
+                        output: f.dest.with_file_name(format!("{stem}-{quant}.gguf")),
+                        quant_args,
+                        quant,
+                    }
+                });
+            (
+                qls_core::config::QWEN_IMAGE_21.to_string(),
+                files,
+                convert,
+                None,
+                links,
+            )
+        };
     if name.is_empty() || name.chars().count() > 80 {
         return Err(AppError::invalid("Name the model (up to 80 characters).").into());
     }
-    if s.engine.installer.is_running() {
-        return Err(AppError::invalid("A download is already running. Wait for it to finish.").into());
-    }
-    let cfg = s.engine.config();
-    if cfg.profiles.iter().any(|p| p.display_name.eq_ignore_ascii_case(&name)) {
+    if cfg
+        .profiles
+        .iter()
+        .any(|p| p.display_name.eq_ignore_ascii_case(&name))
+    {
         return Err(AppError::invalid(format!("A model named {name} already exists.")).into());
     }
-    let dir = cfg.sdcpp_dir.clone();
-    let official = cfg.profiles.iter().find(|p| p.id == OFFICIAL_PROFILE_ID).cloned().ok_or_else(|| AppError::internal("no official profile"))?;
-    let link = |l: &Option<String>| l.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
-    let mut files: Vec<(Role, HfFile, String)> = Vec::new();
-    for (role, l) in [(Role::Diffusion, Some(b.diffusion.clone())), (Role::Vae, b.vae.clone()), (Role::TextEncoder, b.text_encoder.clone()), (Role::VisionProjector, b.vision_projector.clone())] {
-        if let Some(l) = link(&l) {
-            files.push((role, HfFile::parse(&l)?, l));
-        }
+    if !files.iter().any(|f| f.role == Role::Diffusion) {
+        return Err(AppError::invalid(
+            "Paste the link of the diffusion model file, or of its repository.",
+        )
+        .into());
     }
-    if !files.iter().any(|(r, ..)| *r == Role::Diffusion) {
-        return Err(AppError::invalid("Paste the link of the diffusion model file.").into());
-    }
-    let has = |r: Role| files.iter().any(|(x, ..)| *x == r);
-    // Files without a link: the official ones, which must be downloaded already.
+    let has = |r: Role| files.iter().any(|f| f.role == r);
+    // Files without a link: the official ones, which must be downloaded already. Ideogram 4.6
+    // uses the same Qwen3-VL text encoder, without the vision file.
+    let ideogram = model == qls_core::config::IDEOGRAM_46;
     let mut needed = vec![];
     if !has(Role::Vae) {
         needed.push(official.vae.clone());
     }
     if !has(Role::TextEncoder) {
         needed.push(official.text_encoder.clone());
-        needed.extend(official.vision_projector.clone());
+        if !ideogram {
+            needed.extend(official.vision_projector.clone());
+        }
     }
     if needed.iter().any(|p| !p.is_file()) {
         return Err(AppError::invalid("The official model's files are not all downloaded. Set up the official model first, or give a link for every file.").into());
     }
-    let mut downloads = Vec::new();
-    for (role, f, _) in &files {
-        let (size, sha) = hf::file_meta(f).await?;
-        downloads.push(f.download(&dir, &format!("{name}: {}", role.label()), size, &sha));
-    }
+    let downloads = files
+        .iter()
+        .map(|f| {
+            f.file.download_to(
+                &f.dest,
+                &format!("{name}: {}", f.role.label()),
+                f.size,
+                &f.sha256,
+            )
+        })
+        .collect();
     let taken: Vec<&str> = cfg.profiles.iter().map(|p| p.id.as_str()).collect();
     let id = hf::profile_id(&name, &taken);
-    *s.engine.hf_add.lock().unwrap() = hf::AddStatus { name: name.clone(), running: true, ..Default::default() };
+    *s.engine.hf_add.lock().unwrap() = hf::AddStatus {
+        name: name.clone(),
+        running: true,
+        stage: "download".into(),
+        quant: convert.as_ref().map(|c| c.quant.clone()),
+        license,
+        ..Default::default()
+    };
+    s.engine
+        .hf_stop
+        .store(false, std::sync::atomic::Ordering::SeqCst);
 
     let engine = s.engine.clone();
-    let paths: Vec<(Role, PathBuf)> = files.iter().map(|(r, f, _)| (*r, f.dest(&dir))).collect();
-    let links: Vec<String> = files.iter().map(|(.., l)| l.clone()).collect();
+    let job = HfJob {
+        official,
+        id,
+        name,
+        model,
+        files: files.iter().map(|f| (f.role, f.dest.clone())).collect(),
+        convert,
+        links,
+    };
+    // On its own thread: the conversion takes minutes and must not hold the installer's task.
     let on_finish = Box::new(move |complete: bool| {
-        let result = if complete { add_hf_profile(&engine, &official, id, name, &paths, links) } else { Err("The download did not finish.".to_string()) };
-        let mut st = engine.hf_add.lock().unwrap();
-        st.running = false;
-        match result {
-            Ok(id) => st.profile = Some(id),
-            Err(e) => {
-                tracing::warn!("adding a model from Hugging Face failed: {e}");
-                st.error = Some(e);
-                // Files of a model that can't be used go, unless another model uses them.
-                if complete {
-                    remove_unused_hf_files(&engine, paths.iter().map(|(_, p)| p.clone()).collect());
-                }
-            }
-        }
+        std::thread::spawn(move || finish_hf_add(&engine, complete, job));
     });
     s.engine.installer.start(dir, "hf", downloads, on_finish)?;
     Ok(models_hf_status(State(s)).await)
 }
 
+/// After the download: converts, checks and adds the model, or records why not.
+fn finish_hf_add(engine: &Arc<qls_core::engine::Engine>, complete: bool, job: HfJob) {
+    let stopped = || engine.hf_stop.load(std::sync::atomic::Ordering::SeqCst);
+    let downloaded: Vec<PathBuf> = job.files.iter().map(|(_, p)| p.clone()).collect();
+    let result = if complete {
+        convert_and_add(engine, job)
+    } else {
+        Err(HfFailure::Remove("The download did not finish.".into()))
+    };
+    let mut st = engine.hf_add.lock().unwrap();
+    st.running = false;
+    match result {
+        Ok(id) => st.profile = Some(id),
+        Err(f) => {
+            let (msg, remove) = match f {
+                HfFailure::Remove(m) => (m, complete || stopped()),
+                HfFailure::Keep(m) => (m, false),
+            };
+            tracing::warn!("adding a model from Hugging Face failed: {msg}");
+            st.error = Some(if stopped() { "Stopped.".into() } else { msg });
+            drop(st);
+            // Files of a model that can't be used go, unless another model uses them.
+            if remove {
+                remove_unused_hf_files(engine, downloaded);
+            }
+        }
+    }
+}
+
+enum HfFailure {
+    /// The downloaded files are deleted.
+    Remove(String),
+    /// They are kept, so adding the model again only redoes the conversion.
+    Keep(String),
+}
+
+fn convert_and_add(
+    engine: &Arc<qls_core::engine::Engine>,
+    mut job: HfJob,
+) -> Result<String, HfFailure> {
+    if let Some(c) = job.convert.take() {
+        engine.hf_add.lock().unwrap().stage = "convert".into();
+        if c.sources.len() > 1 {
+            qls_core::hf::write_index(&c.input, &c.sources)
+                .map_err(|e| HfFailure::Keep(e.message))?;
+        }
+        let e = engine.clone();
+        let res = qls_core::convert::run(
+            &engine.config().engine_dir(),
+            &c.input,
+            &c.output,
+            &c.quant_args,
+            &engine.hf_stop,
+            move |d, t| {
+                let mut st = e.hf_add.lock().unwrap();
+                (st.convert_done, st.convert_total) = (d, t);
+            },
+        );
+        if c.input != c.sources[0] {
+            let _ = std::fs::remove_file(&c.input);
+        }
+        if let Err(e) = res {
+            let stopped = engine.hf_stop.load(std::sync::atomic::Ordering::SeqCst);
+            let msg = if stopped {
+                e.message
+            } else {
+                format!(
+                    "{} The downloaded files are kept: add the model again to retry.",
+                    e.message
+                )
+            };
+            return Err(if stopped {
+                HfFailure::Remove(msg)
+            } else {
+                HfFailure::Keep(msg)
+            });
+        }
+        for f in &c.sources {
+            let _ = std::fs::remove_file(f);
+        }
+        job.files.retain(|(r, _)| *r != Role::Diffusion);
+        job.files.push((Role::Diffusion, c.output.clone()));
+    }
+    add_hf_profile(engine, &job).map_err(|e| {
+        remove_unused_hf_files(engine, job.files.iter().map(|(_, p)| p.clone()).collect());
+        HfFailure::Keep(e)
+    })
+}
+
 /// Checks the downloaded files and saves them as a new model. Returns its profile id.
-fn add_hf_profile(engine: &qls_core::engine::Engine, official: &qls_core::config::ModelProfile, id: String, name: String, files: &[(Role, PathBuf)], links: Vec<String>) -> Result<String, String> {
+fn add_hf_profile(engine: &qls_core::engine::Engine, job: &HfJob) -> Result<String, String> {
+    use qls_core::config::{IDEOGRAM_46, ProfileCapabilities, RecommendedSettings};
+    let files = &job.files;
+    let official = &job.official;
     let file = |r: Role| files.iter().find(|(x, _)| *x == r).map(|(_, p)| p.clone());
     let mut te_vision = false;
     for (role, path) in files {
-        let vision = modelfile::check(path, *role).map_err(|e| e.message)?;
+        let vision = modelfile::check_for(path, *role, &job.model).map_err(|e| e.message)?;
         if *role == Role::TextEncoder {
             te_vision = vision;
         }
     }
     let te = file(Role::TextEncoder);
+    let ideogram = job.model == IDEOGRAM_46;
     let vision = match (&te, te_vision) {
+        _ if ideogram => None,
         (Some(_), true) => None,
         _ => file(Role::VisionProjector).or_else(|| official.vision_projector.clone()),
     };
-    let profile = qls_core::config::ModelProfile {
-        id: id.clone(),
-        display_name: name,
+    let mut profile = qls_core::config::ModelProfile {
+        id: job.id.clone(),
+        display_name: job.name.clone(),
+        model: job.model.clone(),
         source: qls_core::config::ProfileSource::User,
         scan_dir: None,
         diffusion_model: file(Role::Diffusion).ok_or("no diffusion model")?,
         vae: file(Role::Vae).unwrap_or_else(|| official.vae.clone()),
         text_encoder: te.unwrap_or_else(|| official.text_encoder.clone()),
         vision_projector: vision,
-        links,
+        links: job.links.clone(),
         ..official.clone()
     };
+    if ideogram {
+        // New images only: the engine has no input for Ideogram 4.6's reference images.
+        profile.recommended_settings = RecommendedSettings::ideogram_46();
+        profile.capabilities = ProfileCapabilities {
+            text_to_image: true,
+            edit: false,
+            multi_reference: false,
+            inpaint: false,
+            outpaint: false,
+            alpha: false,
+        };
+    }
     let mut c = engine.config();
     c.profiles.push(profile);
     engine.set_config(c).map_err(|e| e.message)?;
-    tracing::info!("added model {id} from Hugging Face");
-    Ok(id)
+    tracing::info!("added model {} from Hugging Face", job.id);
+    Ok(job.id.clone())
 }
 
 /// Deletes files downloaded from Hugging Face that no model uses any more.

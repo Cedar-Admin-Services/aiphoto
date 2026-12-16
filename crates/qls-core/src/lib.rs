@@ -9,6 +9,7 @@ pub mod examples;
 pub mod geometry;
 pub mod hdr;
 pub mod heif;
+pub mod convert;
 pub mod hf;
 pub mod imaging;
 pub mod installer;

@@ -219,6 +219,8 @@ pub struct Engine {
     pub installer: Arc<crate::installer::Installer>,
     /// The last model added from Hugging Face (hf.rs).
     pub hf_add: Mutex<crate::hf::AddStatus>,
+    /// Set to stop the model being added from Hugging Face while it converts (convert.rs).
+    pub hf_stop: Arc<std::sync::atomic::AtomicBool>,
     pub mac_bench: Arc<crate::mac_bench::MacBench>,
     backend_version: Mutex<Option<String>>,
     last_activity: Mutex<Instant>,
@@ -339,6 +341,7 @@ impl Engine {
             devices: Mutex::new(None),
             installer: crate::installer::Installer::new(),
             hf_add: Mutex::new(Default::default()),
+            hf_stop: Default::default(),
             mac_bench: crate::mac_bench::MacBench::new(),
             backend_version: Mutex::new(None),
             last_activity: Mutex::new(Instant::now()),
@@ -1331,6 +1334,12 @@ impl Engine {
     /// How this machine's measured speed compares with the time model (None: not measured).
     fn speed_factor(&self, cfg: &AppConfig) -> Option<f32> {
         self.speed.get(&crate::speed::machine_key(cfg, self.gpu().as_ref())).map(|c| c.factor)
+    }
+
+    /// The GPU's memory as the planner counts it (the card's, or the simulated size).
+    pub fn vram_mib(&self) -> Option<u64> {
+        self.config()
+            .planning_vram_mib(self.gpu().map(|g| g.planning_mib()))
     }
 
     /// VRAM to plan with: the card's (or the simulated size), less what the user's own model

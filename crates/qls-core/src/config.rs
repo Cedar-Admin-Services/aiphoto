@@ -48,6 +48,10 @@ pub const USER_PROFILE_ID: &str = "qwen-image-2.1-user";
 /// The model a profile's files are (`ModelProfile::model`). Today the only one; future model
 /// definitions (strategy, presets, prompts) will be looked up by this id.
 pub const QWEN_IMAGE_21: &str = "qwen-image-2.1";
+/// Ideogram 4.6 dev (ideogram-ai/Ideogram-4.6-dev), added from Hugging Face (hf.rs): the engine's
+/// Ideogram 4 model (`--diffusion-model`, Qwen3-VL-8B as `--llm`, the FLUX.2 VAE). New images only:
+/// the engine has no input for its reference images.
+pub const IDEOGRAM_46: &str = "ideogram-4.6";
 
 /// Where the text encoder's weights live. Compute always runs on the selected GPU except
 /// for `Cpu`, which also computes on the CPU (slow for image editing, measured ~35×).
@@ -138,11 +142,29 @@ pub enum RefineMode {
     Best,
 }
 
-/// Per-model planning settings. Sampling itself is fixed by the Turbo model: its 8-step
-/// schedule (`planner::TURBO_SIGMAS`) at CFG 1.
+/// The noise schedule a model samples with, at CFG 1.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Schedule {
+    /// Qwen-Image 2.1 Turbo: its fixed 8 steps (`planner::TURBO_SIGMAS`).
+    #[default]
+    QwenTurbo,
+    /// Ideogram 4.6 dev: a logit-normal schedule whose mean moves with the image size
+    /// (`mean = mu + alpha * ln(pixels / 512²)`), no CFG. Official preset V4_6_TURBO_12:
+    /// 12 steps, mu 1.25, std 2.25, alpha 0.25 (ideogram-oss/ideogram4.6 sampler_configs.py).
+    LogitNormal {
+        steps: u32,
+        mu: f64,
+        std: f64,
+        alpha: f64,
+    },
+}
+
+/// Per-model planning settings. Sampling is fixed by the model: `schedule`, at CFG 1.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecommendedSettings {
+    pub schedule: Schedule,
     pub sampler: String,
     /// Pixel area used by Auto resolution at each quality level.
     pub area_fast: u64,
@@ -158,7 +180,35 @@ impl Default for RecommendedSettings {
         // Official Qwen-Image 2.1 Turbo settings (Qwen/Qwen-Image-2.1-Turbo model card): its
         // saved 8-step schedule with flow-matching Euler, no CFG, native 2K buckets. The
         // presets differ only in size: ~1 MP, 1.5K and native 2K.
-        Self { sampler: "euler".into(), area_fast: 1024 * 1024, area_balanced: 1536 * 1536, area_quality: 2048 * 2048, align: 32, max_side: 4096, max_references: 10 }
+        Self {
+            schedule: Schedule::QwenTurbo,
+            sampler: "euler".into(),
+            area_fast: 1024 * 1024,
+            area_balanced: 1536 * 1536,
+            area_quality: 2048 * 2048,
+            align: 32,
+            max_side: 4096,
+            max_references: 10,
+        }
+    }
+}
+
+impl RecommendedSettings {
+    /// Ideogram 4.6 dev: its 12-step preset; sizes in multiples of 16 up to 4096² pixels
+    /// (pipeline_ideogram4_6.py), and no reference images (see [`IDEOGRAM_46`]).
+    pub fn ideogram_46() -> Self {
+        Self {
+            schedule: Schedule::LogitNormal {
+                steps: 12,
+                mu: 1.25,
+                std: 2.25,
+                alpha: 0.25,
+            },
+            align: 16,
+            max_side: 4096,
+            max_references: 0,
+            ..Self::default()
+        }
     }
 }
 

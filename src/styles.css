@@ -497,6 +497,11 @@ svg { display: block; flex: none; }
 .hf-more summary { cursor: pointer; font-size: 13px; color: var(--text-2); margin-bottom: 8px; }
 .hf-progress { display: flex; flex-direction: column; gap: 6px; }
 .hf-progress .btn { align-self: flex-start; }
+.hf-list .hf-tag { font-size: 11px; color: var(--text-2); border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; white-space: nowrap; }
+.hf-token-row { display: flex; align-items: center; gap: 8px; }
+.hf-token-row .input { flex: 1; min-width: 0; }
+.hf-token-row .muted { display: inline-flex; align-items: center; gap: 6px; flex: 1; }
+.hf-license { font-size: 13px; color: var(--text-2); }
 .input, .select { height: 32px; border-radius: 10px; border: 1px solid var(--border-2); background: var(--bg); padding: 0 10px; outline: none; min-width: 0; }
 .input:focus, .select:focus { border-color: var(--text-3); box-shadow: 0 0 0 3px color-mix(in srgb, var(--text) 8%, transparent); }
 textarea.input { height: auto; padding: 8px 10px; resize: vertical; min-height: 60px; }

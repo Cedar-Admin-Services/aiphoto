@@ -516,7 +516,11 @@ impl Installer {
         }
         let start = i as u64 * SEGMENT;
         let end = start + segment_len(i, s.d.size); // exclusive
-        let resp = s.client.get(s.d.url).header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1)).send().await.map_err(|e| Failure::Transient(describe(&e)))?;
+        let resp = crate::hf::authorize(s.client.get(s.d.url), s.d.url)
+            .header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1))
+            .send()
+            .await
+            .map_err(|e| Failure::Transient(describe(&e)))?;
         match resp.status().as_u16() {
             206 => {}
             200 => return Err(Failure::NoRanges),
@@ -586,7 +590,8 @@ impl Installer {
             i.received = have;
             i.error = None;
         });
-        let mut req = client.get(d.url);
+        // The admin's Hugging Face token, for gated models (hf.rs; sent to huggingface.co only).
+        let mut req = crate::hf::authorize(client.get(d.url), d.url);
         if have > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }

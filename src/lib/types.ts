@@ -315,8 +315,22 @@ export interface ModelProfile {
 export interface HfAddStatus {
   name: string;
   running: boolean;
+  /** "download", then "convert" for a .safetensors model converted to GGUF. */
+  stage: string;
+  convert_done: number;
+  convert_total: number;
+  quant: string | null;
+  /** Its non-commercial license, when it has one. */
+  license: string | null;
   profile: string | null;
   error: string | null;
+}
+
+/** GET /models/hf. The token itself is never sent back. */
+export interface HfStatus {
+  add: HfAddStatus;
+  install: InstallStatus;
+  hasToken: boolean;
 }
 
 /** stable-diffusion.cpp build: CUDA (NVIDIA) or Vulkan (AMD, Intel, also NVIDIA). */

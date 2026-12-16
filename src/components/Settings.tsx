@@ -436,6 +436,9 @@ export function Settings() {
                     </select>
                   </label>
                   <span className="muted">{t("settings.myModelHelp")}</span>
+                  {(cfg.profiles.find((p) => p.id === mine) ?? cfg.profiles.find((p) => p.id === cfg.activeProfile))?.model === "ideogram-4.6" && (
+                    <span className="muted">{t("settings.myModelNewOnly")}</span>
+                  )}
                 </>
               )}
               {admin && (

@@ -13,7 +13,7 @@ import {
   dayGroup, isGenericName, placeInCanvas, projectTitle, typedWords, withActionVerb,
   activeLoras, activeOverrides, buildRequest, composing, editing, reviewRequest, wantsPromptReview, toggleLora, MAX_LORAS, jobPercent, compareBase, composerFromRecord, diffPixels, emptyComposer, expansionPixels, expansionPreset, jobLabel, jobSecondsLeft, lutInfo, moveRef, needsPrompt, normalizeQuality, persistentAdvanced, pipelineSummary,
   planPipeline, remainingSeconds, sizeForWidth, timeAgo, upscaleRequest, upscaleTargets, versionLabels, type JobClock, type Ref,
-  neighbourAfterRemoval, pageOutdated, previewIndex, starPromptDue, STAR_PROMPT_AFTER, formatBytes, formatDuration, installItemShort, installItemText, installProgress, installStep, installTimeLeft, timelineLinks, undoTarget, aspectLabel, parseRatio, sizeForRatio, sizeForLongSide, expandToRatio, expandToSize, arcLayout,
+  neighbourAfterRemoval, pageOutdated, previewIndex, starPromptDue, STAR_PROMPT_AFTER, formatBytes, isHfRepoLink, formatDuration, installItemShort, installItemText, installProgress, installStep, installTimeLeft, timelineLinks, undoTarget, aspectLabel, parseRatio, sizeForRatio, sizeForLongSide, expandToRatio, expandToSize, arcLayout,
   goneVersions, moreLikeThisRequest, MORE_LIKE_THIS, PREVIEW_SIDE, stageFitsPreview, viewerWantsFull,
 } from "./logic";
 import type { GenerationRecord, InstallItem, JobView, LoraItem, Plan } from "./types";
@@ -854,5 +854,15 @@ describe("queueAhead", () => {
     expect(queueAhead([late, mine], now, mine)).toEqual({ count: 1, seconds: 5 });
     expect(queueAhead([job("x", "preparing", 0), mine], now, mine)).toEqual({ count: 1, seconds: 30 });
     expect(queueAhead([mine], now, mine)).toEqual({ count: 0, seconds: 0 });
+  });
+});
+
+describe("isHfRepoLink", () => {
+  it("tells a repository link from a file link", () => {
+    expect(isHfRepoLink("https://huggingface.co/ideogram-ai/Ideogram-4.6-dev")).toBe(true);
+    expect(isHfRepoLink(" hf.co/o/r/tree/main/ ")).toBe(true);
+    expect(isHfRepoLink("https://huggingface.co/o/r/blob/main/x.gguf")).toBe(false);
+    expect(isHfRepoLink("https://huggingface.co/datasets/o")).toBe(false);
+    expect(isHfRepoLink("https://example.com/o/r")).toBe(false);
   });
 });

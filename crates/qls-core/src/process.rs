@@ -88,6 +88,8 @@ pub fn build_server_args(cfg: &AppConfig, profile: &ModelProfile) -> Vec<String>
         ]);
     }
     match cfg.prefix_cache_type.as_str() {
+        // Qwen-Image 2.1's own option; another model's engine would not know it.
+        _ if profile.model != crate::config::QWEN_IMAGE_21 => {}
         "auto" => {}
         "off" => a.extend(["--model-args".into(), "qwen_image_2_1_prefix_cache=false".into()]),
         t => a.extend(["--model-args".into(), format!("qwen_image_2_1_prefix_cache_type={t}")]),

@@ -775,6 +775,97 @@ pub const TURBO_SIGMAS: [f32; 9] = [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0
 /// Turbo's step count (fixed: Qwen evaluated no other schedule).
 pub const TURBO_STEPS: u32 = TURBO_SIGMAS.len() as u32 - 1;
 
+impl crate::config::Schedule {
+    pub fn steps(&self) -> u32 {
+        match self {
+            Self::QwenTurbo => TURBO_STEPS,
+            Self::LogitNormal { steps, .. } => *steps,
+        }
+    }
+
+    /// The sigmas sent to sd-server for an image of `size`, `steps() + 1` values ending at 0.
+    /// Logit-normal: the engine's own `LogitNormalScheduler` (Kokon's sd.cpp fork,
+    /// runtime/denoiser.hpp) with Ideogram's clamps (logSNR -15..18), its mean computed here
+    /// because the engine's resolution shift is fixed at alpha 0.5 and 4.6 uses 0.25.
+    pub fn sigmas(&self, size: Size) -> Vec<f32> {
+        match *self {
+            Self::QwenTurbo => TURBO_SIGMAS.to_vec(),
+            Self::LogitNormal {
+                steps,
+                mu,
+                std,
+                alpha,
+            } => {
+                let n = steps.max(1);
+                let mean =
+                    mu + alpha * ((size.width as f64 * size.height as f64) / (512.0 * 512.0)).ln();
+                let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
+                let (lo, hi) = (sigmoid(0.5 * -15.0), sigmoid(0.5 * 18.0));
+                let mut s: Vec<f32> = (0..=n)
+                    .map(|i| {
+                        (sigmoid(mean - std * ndtri(i as f64 / n as f64))).clamp(lo, hi) as f32
+                    })
+                    .collect();
+                s[n as usize] = 0.0;
+                s
+            }
+        }
+    }
+}
+
+/// The standard normal quantile (Acklam's algorithm, as the engine computes it).
+fn ndtri(p: f64) -> f64 {
+    if p <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p >= 1.0 {
+        return f64::INFINITY;
+    }
+    const A: [f64; 6] = [
+        -3.969683028665376e+01,
+        2.209460984245205e+02,
+        -2.759285104469687e+02,
+        1.383577518672690e+02,
+        -3.066479806614716e+01,
+        2.506628277459239e+00,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e+01,
+        1.615858368580409e+02,
+        -1.556989798598866e+02,
+        6.680131188771972e+01,
+        -1.328068155288572e+01,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e+00,
+        -2.549732539343734e+00,
+        4.374664141464968e+00,
+        2.938163982698783e+00,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e+00,
+        3.754408661907416e+00,
+    ];
+    let tail = |q: f64| {
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    };
+    if p < 0.02425 {
+        tail((-2.0 * p.ln()).sqrt())
+    } else if p > 1.0 - 0.02425 {
+        -tail((-2.0 * (1.0 - p).ln()).sqrt())
+    } else {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    }
+}
+
 /// Area of the inpaint guide reference (the region with the painted area marked), as a
 /// share of the working canvas: enough to locate the area, cheap in tokens.
 pub const INPAINT_GUIDE_AREA: f64 = 0.25;
@@ -969,6 +1060,11 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
     if req.prompt.len() > 8000 {
         return Err(AppError::invalid("The prompt is too long (8000 characters max)."));
     }
+    if rec.max_references == 0 && !inputs.image_sizes.is_empty() {
+        return Err(AppError::invalid(
+            "This model makes new images only. To change an image, choose a Qwen-Image model in Settings → General.",
+        ));
+    }
     if inputs.image_sizes.len() > rec.max_references as usize {
         return Err(AppError::invalid(format!("Use at most {} reference images.", rec.max_references)));
     }
@@ -996,7 +1092,7 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
     let budget_area = budget_tokens * PIXELS_PER_TOKEN;
     let tier_area = resolution_area(req.resolution, quality, rec);
     let adv = &req.advanced;
-    let mut steps = TURBO_STEPS;
+    let mut steps = rec.schedule.steps();
     let batch_count = if mode == ResolvedMode::Upscale { 1 } else { adv.batch_count.unwrap_or(1).clamp(1, 8) };
     let mut optimized = false;
     // Diffusion always runs in one pass; larger outputs are enlarged with the upscaler
@@ -1340,7 +1436,7 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
         upscaler: inputs.upscaler.clone(),
         upscale_tile: if inputs.upscale_tile > 0 { inputs.upscale_tile } else { LARGE_UPSCALE_TILE },
         upscale,
-        custom_sigmas: if quick_upscale { Vec::new() } else { TURBO_SIGMAS.to_vec() },
+        custom_sigmas: if quick_upscale { Vec::new() } else { rec.schedule.sigmas(working.canvas) },
         vae_tile,
         reference_detail: matches!(mode, ResolvedMode::Edit | ResolvedMode::MultiReference | ResolvedMode::Compose | ResolvedMode::Inpaint).then(|| adv.reference_detail.unwrap_or_default()),
     })
@@ -1348,6 +1444,69 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ideogram_samples_its_own_schedule_and_makes_new_images_only() {
+        let rec = RecommendedSettings::ideogram_46();
+        // Reference: ideogram-oss/ideogram4.6 scheduler.py (get_schedule_for_resolution, preset
+        // V4_6_TURBO_12), stepped as the engine does, computed in Python.
+        let want_1k = [
+            0.999877, 0.991061, 0.977539, 0.957474, 0.928622, 0.887957, 0.831539, 0.754565,
+            0.651908, 0.519733, 0.358904, 0.180175, 0.0,
+        ];
+        let want_wide = [
+            0.999877, 0.991915, 0.97966, 0.961415, 0.935056, 0.897652, 0.845265, 0.77285, 0.674543,
+            0.544963, 0.382545, 0.195636, 0.0,
+        ];
+        for (size, want) in [
+            (Size::new(1024, 1024), &want_1k),
+            (Size::new(1536, 1024), &want_wide),
+        ] {
+            let got = rec.schedule.sigmas(size);
+            assert_eq!(got.len(), 13);
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert!((*g as f64 - w).abs() < 2e-5, "{size:?}: {got:?}");
+            }
+        }
+        let r = GenerationRequest {
+            prompt: "a lighthouse at dusk".into(),
+            ..Default::default()
+        };
+        let p = plan(
+            &r,
+            &PlanInputs {
+                vram_total_mib: Some(16303),
+                ..Default::default()
+            },
+            &rec,
+        )
+        .unwrap();
+        assert_eq!((p.steps, p.cfg, p.custom_sigmas.len()), (12, 1.0, 13));
+        assert_eq!(p.custom_sigmas, rec.schedule.sigmas(p.working));
+        assert_eq!((p.working.width % 16, p.working.height % 16), (0, 0));
+        let edit = GenerationRequest {
+            prompt: "make it red".into(),
+            images: vec!["input:a".into()],
+            ..Default::default()
+        };
+        let refused = plan(
+            &edit,
+            &PlanInputs {
+                image_sizes: vec![Size::new(1024, 768)],
+                ..Default::default()
+            },
+            &rec,
+        )
+        .unwrap_err();
+        assert!(refused.message.contains("new images only"));
+        // Qwen keeps Turbo's schedule.
+        assert_eq!(
+            RecommendedSettings::default()
+                .schedule
+                .sigmas(Size::new(1024, 1024)),
+            TURBO_SIGMAS.to_vec()
+        );
+    }
+
     #[test]
     fn estimates_follow_the_measured_speed() {
         let r = GenerationRequest { prompt: "a lighthouse at dusk".into(), ..Default::default() };

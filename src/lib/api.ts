@@ -7,7 +7,7 @@ import { t } from "./i18n";
 import { inBrowser } from "./platform";
 import type { ProjectData } from "./store";
 import type {
-  HfAddStatus,
+  HfStatus,
   GpuBackend,
   AppConfig, AppErrorBody, GenerationRecord, GenerationRequest, HardwareReport, InputRecord, InstallStatus, JobView, LoraItem, LutEntry, MacBenchState, ModelFileInfo, ModelScan, ModelSlot, ModelsStatus, Plan,
   ServiceEvent, SetupReport, StatusResponse, UpscalerItem,
@@ -230,8 +230,12 @@ export const api = {
   submit: (r: GenerationRequest) => call<JobView>("/jobs", { method: "POST", body: json(withModel(r)) }),
   /** Admins: download a model from Hugging Face links and offer it to everyone. */
   addHfModel: (b: { name: string; diffusion: string; vae?: string; text_encoder?: string; vision_projector?: string }) =>
-    call<{ add: HfAddStatus; install: InstallStatus }>("/models/hf", { method: "POST", body: json(b) }),
-  hfStatus: () => call<{ add: HfAddStatus; install: InstallStatus }>("/models/hf"),
+    call<HfStatus>("/models/hf", { method: "POST", body: json(b) }),
+  hfStatus: () => call<HfStatus>("/models/hf"),
+  /** Stops the model being added (its download or its conversion). */
+  cancelHf: () => call<HfStatus>("/models/hf/cancel", { method: "POST" }),
+  /** Saves the admin's Hugging Face token (null removes it). */
+  setHfToken: (token: string | null) => call<HfStatus>("/models/hf/token", { method: "PUT", body: json({ token }) }),
   removeHfModel: (id: string) => call<{ removed: string }>(`/models/hf/${encodeURIComponent(id)}`, { method: "DELETE" }),
   job: (id: string) => call<JobView>(`/jobs/${id}`),
   jobs: () => call<JobView[]>("/jobs"),
