@@ -487,6 +487,16 @@ svg { display: block; flex: none; }
 .setting-card-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .setting-card-text strong { font-size: 13.5px; font-weight: 600; }
 .setting-card .btn { flex: none; white-space: nowrap; }
+.hf-models { flex-direction: column; align-items: stretch; gap: 12px; }
+.hf-models .setting-card-text { flex: none; }
+.hf-models > .btn { align-self: flex-start; }
+.hf-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.hf-list li { display: flex; align-items: center; gap: 10px; }
+.hf-list .hf-name { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hf-more { display: flex; flex-direction: column; gap: 10px; }
+.hf-more summary { cursor: pointer; font-size: 13px; color: var(--text-2); margin-bottom: 8px; }
+.hf-progress { display: flex; flex-direction: column; gap: 6px; }
+.hf-progress .btn { align-self: flex-start; }
 .input, .select { height: 32px; border-radius: 10px; border: 1px solid var(--border-2); background: var(--bg); padding: 0 10px; outline: none; min-width: 0; }
 .input:focus, .select:focus { border-color: var(--text-3); box-shadow: 0 0 0 3px color-mix(in srgb, var(--text) 8%, transparent); }
 textarea.input { height: auto; padding: 8px 10px; resize: vertical; min-height: 60px; }

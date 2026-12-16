@@ -3,7 +3,7 @@
 // when the session ends.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, configure, isAdmin, setMe, setSignedOutHandler, subscribe, urls } from "./api";
+import { api, configure, isAdmin, myModel, setMe, setMyModel, setSignedOutHandler, subscribe, urls } from "./api";
 import type { AppConfig } from "./types";
 import { inBrowser } from "./platform";
 
@@ -94,6 +94,29 @@ describe("api in a browser", () => {
     expect(fetch.mock.calls.every((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method !== "PUT")).toBe(true);
     setMe({ id: "admin", name: "admin", role: "admin" });
     expect(isAdmin()).toBe(true);
+    setMe(null);
+    localStorage.clear();
+  });
+
+  it("sends the model each account chose with its jobs", async () => {
+    configure("/api/v1", "");
+    const fetch = vi.fn(() => reply(200, {}));
+    vi.stubGlobal("fetch", fetch);
+    const sent = () => JSON.parse(((fetch.mock.calls.at(-1) as unknown[])[1] as RequestInit).body as string);
+    setMe({ id: "u_ana", name: "ana", role: "user" });
+    await api.submit({ prompt: "a cat", mode: "auto", images: [] } as never);
+    expect(sent().model).toBeUndefined();
+    setMyModel("hf-mine");
+    await api.submit({ prompt: "a cat", mode: "auto", images: [] } as never);
+    expect(sent().model).toBe("hf-mine");
+    await api.plan({ prompt: "a cat", mode: "auto", images: [] } as never);
+    expect(sent().model).toBe("hf-mine");
+    // Another account in this browser has its own choice.
+    setMe({ id: "u_bo", name: "bo", role: "user" });
+    expect(myModel()).toBe("");
+    setMe({ id: "u_ana", name: "ana", role: "user" });
+    setMyModel("");
+    expect(myModel()).toBe("");
     setMe(null);
     localStorage.clear();
   });

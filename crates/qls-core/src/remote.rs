@@ -340,6 +340,7 @@ pub fn browser_allowed(method: &str, path: &str) -> bool {
         ("PUT", ["config"]) => true,
         ("POST", ["setup", "install" | "gpu"] | ["setup", "install", "cancel"]) => true,
         ("POST", ["models", "use" | "vae" | "dit"]) => true,
+        ("GET" | "POST", ["models", "hf"]) | ("DELETE", ["models", "hf", _]) => true,
         ("POST", ["upscalers", _, "download"]) => true,
         ("POST", ["backend", "start" | "stop" | "restart"]) => true,
         ("POST", ["plan" | "jobs" | "inputs" | "examples"] | ["projects", "import"]) => true,
@@ -366,7 +367,7 @@ pub fn admin_only(method: &str, path: &str) -> bool {
         ("PUT", ["config"]) => true,
         ("POST", ["setup", "install" | "gpu"] | ["setup", "install", "cancel"]) => true,
         ("DELETE", ["setup", "legacy-upscalers"]) => true,
-        ("POST", ["models", ..]) => true,
+        ("POST", ["models", ..]) | (_, ["models", "hf", ..]) => true,
         ("POST", ["upscalers", _, "download"]) => true,
         ("POST", ["backend", "stop" | "restart"]) => true,
         ("POST", ["loras"]) | ("PATCH" | "DELETE", ["loras", _]) => true,
@@ -629,6 +630,9 @@ mod tests {
             ("POST", "/users"),
             ("PATCH", "/users/u_a"),
             ("DELETE", "/users/u_a"),
+            ("GET", "/models/hf"),
+            ("POST", "/models/hf"),
+            ("DELETE", "/models/hf/hf-a"),
         ] {
             assert!(admin_only(m, p), "{m} {p}");
         }
@@ -646,6 +650,7 @@ mod tests {
             assert!(!admin_only(m, p), "{m} {p}");
         }
         assert!(browser_allowed("POST", "/account/password") && browser_allowed("GET", "/users"));
+        assert!(browser_allowed("POST", "/models/hf") && browser_allowed("DELETE", "/models/hf/hf-a") && !browser_allowed("DELETE", "/models/use"));
     }
 
     #[test]

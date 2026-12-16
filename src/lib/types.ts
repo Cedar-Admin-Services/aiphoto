@@ -41,6 +41,8 @@ export type ReferenceDetail = "standard" | "full";
 
 export interface GenerationRequest {
   prompt: string;
+  /** Model profile to run (`AppConfig.profiles`); none: the server's default. */
+  model?: string | null;
   negative_prompt?: string | null;
   mode: Mode;
   images: string[];
@@ -305,6 +307,16 @@ export interface ModelProfile {
   backendArgs: string[];
   recommendedSettings: Record<string, unknown>;
   capabilities: Record<string, boolean>;
+  /** Hugging Face links its files were downloaded from (a model an admin added). */
+  links?: string[];
+}
+
+/** Settings → Models → Add from Hugging Face (`/models/hf`). */
+export interface HfAddStatus {
+  name: string;
+  running: boolean;
+  profile: string | null;
+  error: string | null;
 }
 
 /** stable-diffusion.cpp build: CUDA (NVIDIA) or Vulkan (AMD, Intel, also NVIDIA). */

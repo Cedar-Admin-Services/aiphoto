@@ -7,6 +7,7 @@ import { t } from "./i18n";
 import { inBrowser } from "./platform";
 import type { ProjectData } from "./store";
 import type {
+  HfAddStatus,
   GpuBackend,
   AppConfig, AppErrorBody, GenerationRecord, GenerationRequest, HardwareReport, InputRecord, InstallStatus, JobView, LoraItem, LutEntry, MacBenchState, ModelFileInfo, ModelScan, ModelSlot, ModelsStatus, Plan,
   ServiceEvent, SetupReport, StatusResponse, UpscalerItem,
@@ -75,6 +76,16 @@ function localUi(): Record<string, unknown> {
     return {};
   }
 }
+/** The model this person makes images with (a profile id; "" = the server's default). Each
+ * account chooses its own, kept in this browser. */
+const modelKey = () => `kokon.model.${me?.id ?? "admin"}`;
+export const myModel = () => localStorage.getItem(modelKey()) ?? "";
+export function setMyModel(id: string) {
+  if (id) localStorage.setItem(modelKey(), id);
+  else localStorage.removeItem(modelKey());
+}
+const withModel = (r: GenerationRequest): GenerationRequest => (r.model || !myModel() ? r : { ...r, model: myModel() });
+
 /** The settings as last read from the service, to tell a user's own flags from a real change. */
 let serverConfig: AppConfig | null = null;
 const withoutUi = (c: AppConfig) => JSON.stringify({ ...c, ui: null });
@@ -215,8 +226,13 @@ export const api = {
   stopBackend: () => call<{ stopped: boolean }>("/backend/stop", { method: "POST" }),
   restartBackend: () => call<{ ready: boolean }>("/backend/restart", { method: "POST" }),
   diagnostics: () => call<{ text: string }>("/diagnostics"),
-  plan: (r: GenerationRequest) => call<Plan>("/plan", { method: "POST", body: json(r) }),
-  submit: (r: GenerationRequest) => call<JobView>("/jobs", { method: "POST", body: json(r) }),
+  plan: (r: GenerationRequest) => call<Plan>("/plan", { method: "POST", body: json(withModel(r)) }),
+  submit: (r: GenerationRequest) => call<JobView>("/jobs", { method: "POST", body: json(withModel(r)) }),
+  /** Admins: download a model from Hugging Face links and offer it to everyone. */
+  addHfModel: (b: { name: string; diffusion: string; vae?: string; text_encoder?: string; vision_projector?: string }) =>
+    call<{ add: HfAddStatus; install: InstallStatus }>("/models/hf", { method: "POST", body: json(b) }),
+  hfStatus: () => call<{ add: HfAddStatus; install: InstallStatus }>("/models/hf"),
+  removeHfModel: (id: string) => call<{ removed: string }>(`/models/hf/${encodeURIComponent(id)}`, { method: "DELETE" }),
   job: (id: string) => call<JobView>(`/jobs/${id}`),
   jobs: () => call<JobView[]>("/jobs"),
   cancel: (id: string) => call<JobView>(`/jobs/${id}/cancel`, { method: "POST" }),

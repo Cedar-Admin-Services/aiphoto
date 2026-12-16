@@ -217,6 +217,8 @@ pub struct Engine {
     devices: Mutex<Option<DeviceList>>,
     /// First-run downloads (setup wizard).
     pub installer: Arc<crate::installer::Installer>,
+    /// The last model added from Hugging Face (hf.rs).
+    pub hf_add: Mutex<crate::hf::AddStatus>,
     pub mac_bench: Arc<crate::mac_bench::MacBench>,
     backend_version: Mutex<Option<String>>,
     last_activity: Mutex<Instant>,
@@ -336,6 +338,7 @@ impl Engine {
             gpus: Mutex::new((None, Vec::new())),
             devices: Mutex::new(None),
             installer: crate::installer::Installer::new(),
+            hf_add: Mutex::new(Default::default()),
             mac_bench: crate::mac_bench::MacBench::new(),
             backend_version: Mutex::new(None),
             last_activity: Mutex::new(Instant::now()),
@@ -926,7 +929,12 @@ impl Engine {
         // A model file on a drive that is not connected, moved or deleted: say so now, so the
         // app can guide the user (Setup), instead of failing once the job starts. Also with the
         // model loaded: sd-server opens the files again for every image.
-        if let Some(e) = self.config().missing_files_error() {
+        if let Some(m) = &request.model
+            && !self.config().profiles.iter().any(|p| &p.id == m)
+        {
+            return Err(AppError::invalid("This model was removed. Choose another in Settings → General."));
+        }
+        if let Some(e) = self.config_for(&request).missing_files_error() {
             return Err(e);
         }
         if let Some(seed) = request.seed
@@ -1333,9 +1341,22 @@ impl Engine {
         cfg.planning_vram_mib(gpu.map(|g| g.planning_mib())).map(|v| v.saturating_sub(cfg.model_vram_extra_mib(unified)))
     }
 
+    /// The settings a job runs with: its own model (`GenerationRequest::model`, any user can pick
+    /// one of the profiles), else the server's chosen one. A model removed since is ignored here;
+    /// `submit` refuses it.
+    pub fn config_for(&self, req: &GenerationRequest) -> AppConfig {
+        let mut cfg = self.config();
+        if let Some(m) = &req.model
+            && cfg.profiles.iter().any(|p| &p.id == m)
+        {
+            cfg.active_profile = m.clone();
+        }
+        cfg
+    }
+
     /// Dry run: the plan a request would get (used by the UI to show working sizes).
     pub fn preview_plan(&self, req: &GenerationRequest, sizes: Vec<Size>, mask: Option<(Size, Option<crate::geometry::Rect>, f64)>) -> AppResult<Plan> {
-        let cfg = self.config();
+        let cfg = self.config_for(req);
         let vram = self.planning_vram(&cfg);
         let mut inputs = plan_inputs(&cfg, sizes, mask, vram);
         inputs.speed_factor = self.speed_factor(&cfg);
@@ -1356,7 +1377,7 @@ impl Engine {
             j.view.queue_position = 0;
         });
         // A file that went missing while the job was queued (see `submit`).
-        if let Some(e) = self.config().missing_files_error() {
+        if let Some(e) = self.config_for(&request).missing_files_error() {
             return Err(e);
         }
 
@@ -1397,7 +1418,7 @@ impl Engine {
             let this = self.clone();
             let _ = tokio::task::spawn_blocking(move || this.pin_device()).await;
         }
-        let cfg = self.config();
+        let cfg = self.config_for(&request);
         let profile = cfg.profile().clone();
         let vram = self.planning_vram(&cfg);
         let mask_info = mask.as_ref().map(|(m, _)| (Size::new(m.width(), m.height()), imaging::mask_bbox(m, 16), imaging::mask_coverage(m, 16)));
@@ -2027,7 +2048,7 @@ impl Engine {
         enhanced_prompt: Option<String>,
         loras: Vec<AppliedLora>,
     ) -> AppResult<GenerationRecord> {
-        let cfg = self.config();
+        let cfg = self.config_for(req);
         let id = new_id();
         let now = chrono::Local::now();
         let store = if req.private { &self.private_store } else { &self.store };
@@ -2955,6 +2976,24 @@ mod tests {
         for f in [&png, &jpg, &webp] {
             assert_eq!(f.windows(17).any(|w| w == b"DigitalSourceType"), mark);
         }
+    }
+
+    #[test]
+    fn a_job_runs_with_the_model_its_user_chose() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig { output_dir: dir.path().join("out"), ..Default::default() };
+        let mut other = cfg.profiles[0].clone();
+        other.id = "hf-other".into();
+        other.diffusion_model = dir.path().join("other.gguf");
+        cfg.profiles.push(other);
+        let e = Engine::new(cfg, dir.path()).unwrap();
+        let chosen = GenerationRequest { prompt: "a cat".into(), model: Some("hf-other".into()), ..Default::default() };
+        assert_eq!(e.config_for(&chosen).profile().id, "hf-other");
+        assert_eq!(e.config_for(&GenerationRequest::default()).profile().id, crate::config::OFFICIAL_PROFILE_ID);
+        // A model that was removed: refused when sent, ignored once queued.
+        let gone = GenerationRequest { model: Some("hf-gone".into()), ..chosen.clone() };
+        assert_eq!(e.config_for(&gone).profile().id, crate::config::OFFICIAL_PROFILE_ID);
+        assert!(e.submit(gone, None).unwrap_err().message.contains("removed"));
     }
 
     #[test]

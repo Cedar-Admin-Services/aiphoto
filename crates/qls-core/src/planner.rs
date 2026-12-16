@@ -252,6 +252,9 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GenerationRequest {
     pub prompt: String,
+    /// The model profile to run (config `profiles`); None: the server's chosen model.
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub negative_prompt: Option<String>,
     #[serde(default)]

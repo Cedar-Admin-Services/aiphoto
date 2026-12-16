@@ -79,6 +79,8 @@ pub fn router(state: Arc<AppState>, lan: bool) -> Router {
         .route("/models/use", post(models_use))
         .route("/models/vae", post(models_improve_vae))
         .route("/models/dit", post(models_new_dit))
+        .route("/models/hf", get(models_hf_status).post(models_hf_add))
+        .route("/models/hf/{id}", delete(models_hf_remove))
         .route("/upscalers", get(list_upscalers))
         .route("/upscalers/{name}/download", post(download_upscaler))
         .route("/matte", get(matte_status).post(matte_image))
@@ -1738,6 +1740,152 @@ async fn models_new_dit(State(s): St) -> ApiResult<Json<Value>> {
     });
     s.engine.installer.start(dir, "dit", vec![catalog::TURBO_Q4_K_M], on_finish)?;
     Ok(Json(serde_json::to_value(s.engine.installer.status()).unwrap()))
+}
+
+/// Settings → Models → Add from Hugging Face: the progress of the last model added.
+async fn models_hf_status(State(s): St) -> Json<Value> {
+    let add = s.engine.hf_add.lock().unwrap().clone();
+    Json(json!({ "add": add, "install": s.engine.installer.status() }))
+}
+
+/// Downloads a model from Hugging Face links (hf.rs) and, once every file is there and checked,
+/// adds it as a model any user can pick. Files without a link are the official ones.
+async fn models_hf_add(State(s): St, Json(b): Json<qls_core::hf::AddRequest>) -> ApiResult<Json<Value>> {
+    use qls_core::hf::{self, HfFile};
+    let name = b.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(AppError::invalid("Name the model (up to 80 characters).").into());
+    }
+    if s.engine.installer.is_running() {
+        return Err(AppError::invalid("A download is already running. Wait for it to finish.").into());
+    }
+    let cfg = s.engine.config();
+    if cfg.profiles.iter().any(|p| p.display_name.eq_ignore_ascii_case(&name)) {
+        return Err(AppError::invalid(format!("A model named {name} already exists.")).into());
+    }
+    let dir = cfg.sdcpp_dir.clone();
+    let official = cfg.profiles.iter().find(|p| p.id == OFFICIAL_PROFILE_ID).cloned().ok_or_else(|| AppError::internal("no official profile"))?;
+    let link = |l: &Option<String>| l.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+    let mut files: Vec<(Role, HfFile, String)> = Vec::new();
+    for (role, l) in [(Role::Diffusion, Some(b.diffusion.clone())), (Role::Vae, b.vae.clone()), (Role::TextEncoder, b.text_encoder.clone()), (Role::VisionProjector, b.vision_projector.clone())] {
+        if let Some(l) = link(&l) {
+            files.push((role, HfFile::parse(&l)?, l));
+        }
+    }
+    if !files.iter().any(|(r, ..)| *r == Role::Diffusion) {
+        return Err(AppError::invalid("Paste the link of the diffusion model file.").into());
+    }
+    let has = |r: Role| files.iter().any(|(x, ..)| *x == r);
+    // Files without a link: the official ones, which must be downloaded already.
+    let mut needed = vec![];
+    if !has(Role::Vae) {
+        needed.push(official.vae.clone());
+    }
+    if !has(Role::TextEncoder) {
+        needed.push(official.text_encoder.clone());
+        needed.extend(official.vision_projector.clone());
+    }
+    if needed.iter().any(|p| !p.is_file()) {
+        return Err(AppError::invalid("The official model's files are not all downloaded. Set up the official model first, or give a link for every file.").into());
+    }
+    let mut downloads = Vec::new();
+    for (role, f, _) in &files {
+        let (size, sha) = hf::file_meta(f).await?;
+        downloads.push(f.download(&dir, &format!("{name}: {}", role.label()), size, &sha));
+    }
+    let taken: Vec<&str> = cfg.profiles.iter().map(|p| p.id.as_str()).collect();
+    let id = hf::profile_id(&name, &taken);
+    *s.engine.hf_add.lock().unwrap() = hf::AddStatus { name: name.clone(), running: true, ..Default::default() };
+
+    let engine = s.engine.clone();
+    let paths: Vec<(Role, PathBuf)> = files.iter().map(|(r, f, _)| (*r, f.dest(&dir))).collect();
+    let links: Vec<String> = files.iter().map(|(.., l)| l.clone()).collect();
+    let on_finish = Box::new(move |complete: bool| {
+        let result = if complete { add_hf_profile(&engine, &official, id, name, &paths, links) } else { Err("The download did not finish.".to_string()) };
+        let mut st = engine.hf_add.lock().unwrap();
+        st.running = false;
+        match result {
+            Ok(id) => st.profile = Some(id),
+            Err(e) => {
+                tracing::warn!("adding a model from Hugging Face failed: {e}");
+                st.error = Some(e);
+                // Files of a model that can't be used go, unless another model uses them.
+                if complete {
+                    remove_unused_hf_files(&engine, paths.iter().map(|(_, p)| p.clone()).collect());
+                }
+            }
+        }
+    });
+    s.engine.installer.start(dir, "hf", downloads, on_finish)?;
+    Ok(models_hf_status(State(s)).await)
+}
+
+/// Checks the downloaded files and saves them as a new model. Returns its profile id.
+fn add_hf_profile(engine: &qls_core::engine::Engine, official: &qls_core::config::ModelProfile, id: String, name: String, files: &[(Role, PathBuf)], links: Vec<String>) -> Result<String, String> {
+    let file = |r: Role| files.iter().find(|(x, _)| *x == r).map(|(_, p)| p.clone());
+    let mut te_vision = false;
+    for (role, path) in files {
+        let vision = modelfile::check(path, *role).map_err(|e| e.message)?;
+        if *role == Role::TextEncoder {
+            te_vision = vision;
+        }
+    }
+    let te = file(Role::TextEncoder);
+    let vision = match (&te, te_vision) {
+        (Some(_), true) => None,
+        _ => file(Role::VisionProjector).or_else(|| official.vision_projector.clone()),
+    };
+    let profile = qls_core::config::ModelProfile {
+        id: id.clone(),
+        display_name: name,
+        source: qls_core::config::ProfileSource::User,
+        scan_dir: None,
+        diffusion_model: file(Role::Diffusion).ok_or("no diffusion model")?,
+        vae: file(Role::Vae).unwrap_or_else(|| official.vae.clone()),
+        text_encoder: te.unwrap_or_else(|| official.text_encoder.clone()),
+        vision_projector: vision,
+        links,
+        ..official.clone()
+    };
+    let mut c = engine.config();
+    c.profiles.push(profile);
+    engine.set_config(c).map_err(|e| e.message)?;
+    tracing::info!("added model {id} from Hugging Face");
+    Ok(id)
+}
+
+/// Deletes files downloaded from Hugging Face that no model uses any more.
+fn remove_unused_hf_files(engine: &qls_core::engine::Engine, files: Vec<PathBuf>) {
+    let cfg = engine.config();
+    for f in files {
+        let used = cfg.profiles.iter().any(|p| p.files().iter().any(|(_, x, _)| *x == f.as_path()));
+        if !used && qls_core::hf::is_downloaded(&cfg.sdcpp_dir, &f) && std::fs::remove_file(&f).is_ok() {
+            tracing::info!("removed {}", f.display());
+            if let Some(d) = f.parent() {
+                let _ = std::fs::remove_dir(d);
+            }
+        }
+    }
+}
+
+/// Removes a model added from Hugging Face, and its files no other model uses.
+async fn models_hf_remove(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let mut c = s.engine.config();
+    let Some(i) = c.profiles.iter().position(|p| p.id == id && p.id.starts_with("hf-")) else {
+        return Err(AppError::new(ErrorCode::NotFound, "No model added from Hugging Face has this id.").into());
+    };
+    if s.engine.has_pending_work() {
+        return Err(AppError::invalid("Images are being made. Remove the model once the queue is empty.").into());
+    }
+    let gone = c.profiles.remove(i);
+    if c.active_profile == id {
+        c.active_profile = OFFICIAL_PROFILE_ID.into();
+    }
+    s.engine.set_config(c)?;
+    let files: Vec<PathBuf> = gone.files().iter().map(|(_, p, _)| p.to_path_buf()).collect();
+    let e = s.engine.clone();
+    let _ = tokio::task::spawn_blocking(move || remove_unused_hf_files(&e, files)).await;
+    Ok(Json(json!({ "removed": id })))
 }
 
 fn role_of(label: &str) -> Option<Role> {

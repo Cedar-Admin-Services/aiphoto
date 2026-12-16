@@ -1,7 +1,8 @@
 import { Activity, Copy, Cpu, Download, FolderOpen, HardDrive, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, UserRound, Users as UsersIcon, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { api, isAdmin } from "../lib/api";
+import { api, isAdmin, myModel, setMyModel } from "../lib/api";
+import { HfModels } from "./HfModels";
 import { AccountSettings, UsersSettings } from "./Users";
 import { native } from "../lib/native";
 import { inBrowser } from "../lib/platform";
@@ -254,6 +255,8 @@ export function Settings() {
   const [ms, setMs] = useState<ModelsStatus | null>(null);
   const [legacy, setLegacy] = useState<{ files: string[]; bytes: number } | null>(null);
   const [dirty, setDirty] = useState(false);
+  // The model this person makes images with (kept in this browser, applies at once).
+  const [mine, setMine] = useState(myModel);
   const [theme, setTheme] = useState(themeChoice);
   const [language, setLanguage] = useState(langChoice);
   const [enhancerDefaults, setEnhancerDefaults] = useState<{ t2i: string; edit: string; compose?: string; max_chars: number } | null>(null);
@@ -338,6 +341,16 @@ export function Settings() {
     setCfg({ ...cfg, ...patch });
     setDirty(true);
   };
+  // A model was added or removed on the server: take its list, keep the rest of the draft.
+  const reloadProfiles = () =>
+    api.config().then(
+      (saved) => setCfg((c) => (c ? { ...c, profiles: saved.profiles, activeProfile: saved.profiles.some((p) => p.id === c.activeProfile) ? c.activeProfile : saved.activeProfile } : saved)),
+      () => {},
+    );
+  const chooseMine = (id: string) => {
+    setMyModel(id);
+    setMine(id);
+  };
   const setProfile = (patch: Partial<ModelProfile>) => set({ profiles: cfg.profiles.map((p) => (p.id === profile.id ? { ...p, ...patch } : p)) });
   // Upscaler options apply at once, like in the Advanced menu: saved on top of the stored
   // settings (other unsaved fields stay a draft) and mirrored in the draft, so Save keeps them.
@@ -409,6 +422,22 @@ export function Settings() {
 
           {tab === "general" && (
             <>
+              {cfg.profiles.length > 1 && (
+                <>
+                  <label className="field-row">
+                    <span>{t("settings.myModel")}</span>
+                    <select className="select" value={cfg.profiles.some((p) => p.id === mine) ? mine : ""} onChange={(e) => chooseMine(e.target.value)}>
+                      <option value="">{t("settings.myModelDefault", { name: (cfg.profiles.find((p) => p.id === cfg.activeProfile) ?? cfg.profiles[0]).displayName })}</option>
+                      {cfg.profiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.displayName}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <span className="muted">{t("settings.myModelHelp")}</span>
+                </>
+              )}
               {admin && (
                 <>
                   <PathField label={t("settings.saveImagesTo")} value={cfg.outputDir} folder open onChange={(v) => set({ outputDir: v })} />
@@ -575,6 +604,7 @@ export function Settings() {
               ) : (
                 <span className="muted">{t("settings.modelNamed", { name: profile.displayName })}</span>
               )}
+              {cfg.profiles.length > 1 && <span className="muted">{t("settings.modelDefaultHelp")}</span>}
               {profile.source === "official" ? (
                 // The official files follow the install folder and preset; own files get their own profile.
                 <div className="setting-card">
@@ -628,6 +658,7 @@ export function Settings() {
                   <PathField label={t("settings.visionProjector")} value={profile.visionProjector ?? ""} onChange={(v) => setProfile({ visionProjector: v || null })} />
                 </>
               )}
+              <HfModels profiles={cfg.profiles} onChanged={reloadProfiles} />
               {ms?.dit.update && (
                 <div className="setting-card">
                   <div className="setting-card-text">

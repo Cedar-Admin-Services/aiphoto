@@ -622,6 +622,12 @@ pub fn official_for(role: Role, preset: &Preset) -> Download {
     }
 }
 
+/// Checks that `path` is a usable Qwen-Image 2.1 `role` file; returns whether a text encoder
+/// carries the vision weights (a file downloaded from Hugging Face, hf.rs).
+pub fn check(path: &Path, role: Role) -> Result<bool, AppError> {
+    resolve(&Slot::Path(path.to_path_buf()), role, crate::catalog::preset(crate::catalog::DEFAULT_PRESET).unwrap()).map(|(_, vision)| vision)
+}
+
 /// The path a slot resolves to, checked: the user's file must be a usable `role` file; an
 /// official download goes into the folder under its own name (a file of that name already
 /// there must be the official one). Also returns whether a text encoder has vision weights.

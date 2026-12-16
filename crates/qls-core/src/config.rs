@@ -205,6 +205,8 @@ pub struct ModelProfile {
     pub vision_projector: Option<PathBuf>,
     /// Extra sd-server arguments specific to this model.
     pub backend_args: Vec<String>,
+    /// The Hugging Face links its files were downloaded from (hf.rs); empty for other profiles.
+    pub links: Vec<String>,
     pub recommended_settings: RecommendedSettings,
     pub capabilities: ProfileCapabilities,
 }
@@ -233,6 +235,7 @@ impl ModelProfile {
             text_encoder: preset.text_encoder.path(sdcpp_dir),
             vision_projector: Some(VISION_PROJECTOR.path(sdcpp_dir)),
             backend_args: vec![],
+            links: vec![],
             recommended_settings: RecommendedSettings::default(),
             capabilities: ProfileCapabilities::default(),
         }
