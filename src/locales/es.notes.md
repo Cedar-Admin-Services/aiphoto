@@ -85,4 +85,3 @@ Reviewed by a native Latin American speaker (issue #60): where the two differ, t
 - logic.minutesAgo/hoursAgo/daysAgo: "hace {count} min / h / d".
 - advanced.vaeTiling: "VAE por mosaicos"; settings.flashAttention and advanced.sampler kept in English (technical terms).
 - ownModels.wrongRole*: "es un archivo de tipo …", piece names kept in English lowercase as the notes ask ("diffusion", "vae", "text encoder", "vision projector").
-- aiCheck.contentCredentials: kept "Content Credentials" (standard name).

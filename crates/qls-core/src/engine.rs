@@ -516,6 +516,9 @@ impl Engine {
     /// Never fails the job: without the model the file keeps its XMP and a note says so.
     pub(crate) fn mark<'a>(&self, img: &'a image::RgbaImage, rec: &mut GenerationRecord, inputs: &[InputRecord]) -> std::borrow::Cow<'a, image::RgbaImage> {
         use std::borrow::Cow;
+        if !crate::provenance::MARK_OUTPUTS {
+            return Cow::Borrowed(img);
+        }
         let dir = self.config().sdcpp_dir;
         // An upscale or LUT changes no content: it is what its parent was (a LUT of a LUT of a
         // camera photo is no more AI-made than the photo).
@@ -2112,7 +2115,7 @@ impl Engine {
         let marked = self.mark(img, &mut rec, inputs);
         let img: &image::RgbaImage = &marked;
         let bytes = match &hdr {
-            Some(gm) => crate::hdr::encode_ultra_hdr(img, icc, gm, 95, &crate::provenance::attributes(&rec)).map_err(|e| AppError::new(ErrorCode::Internal, "Failed to encode the HDR JPEG.").detail(e))?,
+            Some(gm) => crate::hdr::encode_ultra_hdr(img, icc, gm, 95, &if crate::provenance::MARK_OUTPUTS { crate::provenance::attributes(&rec) } else { String::new() }).map_err(|e| AppError::new(ErrorCode::Internal, "Failed to encode the HDR JPEG.").detail(e))?,
             None => encode_output(img, format, &rec, icc)?,
         };
         write_atomic(&file, &bytes)?;
@@ -2208,20 +2211,26 @@ fn numbered(path: &str, i: usize) -> String {
 }
 
 pub fn encode_output(img: &image::RgbaImage, format: OutputFormat, rec: &GenerationRecord, icc: Option<&[u8]>) -> AppResult<Vec<u8>> {
+    // Each format carries the AI marking (provenance.rs) when it is on; a PNG always keeps Kokon's
+    // own recipe (prompt, seed, settings), which reopening an image and its seed rely on.
+    let mark = crate::provenance::MARK_OUTPUTS;
     match format {
-        // Each format carries the AI marking (provenance.rs).
         OutputFormat::Png => {
             let text = rec.png_text();
             let xmp = crate::provenance::xmp(rec);
             let mut pairs: Vec<(&str, &str)> = text.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            pairs.push(("XML:com.adobe.xmp", &xmp));
+            if mark {
+                pairs.push(("XML:com.adobe.xmp", &xmp));
+            }
             imaging::encode_png(img, &pairs, icc, false)
         }
-        OutputFormat::Jpeg => Ok(crate::provenance::jpeg_with_xmp(&imaging::encode_jpeg(img, 95)?, &crate::provenance::xmp(rec))),
-        OutputFormat::Webp => {
+        OutputFormat::Jpeg if mark => Ok(crate::provenance::jpeg_with_xmp(&imaging::encode_jpeg(img, 95)?, &crate::provenance::xmp(rec))),
+        OutputFormat::Jpeg => imaging::encode_jpeg(img, 95),
+        OutputFormat::Webp if mark => {
             let alpha = img.pixels().any(|p| p[3] < 255);
             Ok(crate::provenance::webp_with_xmp(&imaging::encode_webp_lossless(img)?, &crate::provenance::xmp(rec), img.width(), img.height(), alpha))
         }
+        OutputFormat::Webp => imaging::encode_webp_lossless(img),
     }
 }
 
@@ -2717,6 +2726,9 @@ mod tests {
     fn saved_results_carry_both_ai_marks() {
         // Needs the TrustMark models: KOKON_TEST_MODELS is a folder holding models/watermark/.
         let Ok(models) = std::env::var("KOKON_TEST_MODELS") else { return };
+        if !crate::provenance::MARK_OUTPUTS {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let cfg = AppConfig { output_dir: dir.path().join("out"), sdcpp_dir: PathBuf::from(models), ..Default::default() };
         let e = Engine::new(cfg, dir.path()).unwrap();
@@ -2762,14 +2774,20 @@ mod tests {
         assert!(!crate::provenance::is_ai(&rec) && rec.source_type.is_none());
         assert_eq!(crate::provenance::declared_ai_type(&std::fs::read(&rec.file_path).unwrap()), None);
         let twice = e.apply_lut(&format!("gen:{}", rec.id), &lut.name, 0.5, false, None, None).unwrap();
-        assert_eq!((twice.source_type.as_deref(), crate::provenance::is_ai(&twice)), (Some("algorithmicallyEnhanced"), false));
         // An imported image that says it was AI-made stays marked so (the Code's Measure 1.2).
         let ai_rec = test_record("ai", 1, "ai.jpg");
         let ai = crate::provenance::jpeg_with_xmp(&imaging::encode_jpeg(&image::RgbaImage::from_pixel(16, 8, image::Rgba([9, 9, 9, 255])), 90).unwrap(), &crate::provenance::xmp(&GenerationRecord { mode: "generate".into(), ..ai_rec }));
         let ai_input = e.store.put_input(&ai, Some("from-another-app.jpg"), None).unwrap();
         let kept = e.apply_lut(&format!("input:{}", ai_input.id), &lut.name, 0.5, false, None, None).unwrap();
-        assert_eq!(kept.source_type.as_deref(), Some("trainedAlgorithmicMedia"));
-        assert_eq!(crate::provenance::declared_ai_type(&std::fs::read(&kept.file_path).unwrap()), Some("trainedAlgorithmicMedia"));
+        if crate::provenance::MARK_OUTPUTS {
+            assert_eq!((twice.source_type.as_deref(), crate::provenance::is_ai(&twice)), (Some("algorithmicallyEnhanced"), false));
+            assert_eq!(kept.source_type.as_deref(), Some("trainedAlgorithmicMedia"));
+            assert_eq!(crate::provenance::declared_ai_type(&std::fs::read(&kept.file_path).unwrap()), Some("trainedAlgorithmicMedia"));
+        } else {
+            // Marking off: no result says it is AI-made, not even one of a marked import.
+            assert_eq!(crate::provenance::declared_ai_type(&std::fs::read(&kept.file_path).unwrap()), None);
+            assert_eq!(crate::provenance::declared_ai_type(&std::fs::read(&twice.file_path).unwrap()), None);
+        }
         assert_eq!(rec.request["images"][0], src.as_str(), "made from the source (timeline link)");
         assert_eq!(rec.request["lut"]["intensity"], 0.5);
         assert!(Path::new(&rec.file_path).starts_with(dir.path().join("out")) && rec.file_path.ends_with(".png"));
@@ -2927,14 +2945,15 @@ mod tests {
         let rec = test_record("x", 1, "f");
         let png = encode_output(&img, OutputFormat::Png, &rec, None).unwrap();
         assert!(imaging::read_png_text(&png).iter().any(|(k, _)| k == "qls:generation"));
-        // The AI marking (provenance.rs) in every format.
-        assert!(imaging::read_png_text(&png).iter().any(|(k, v)| k == "XML:com.adobe.xmp" && v.contains("Iptc4xmpExt:DigitalSourceType")));
+        // The AI marking (provenance.rs) in every format when it is on, in none when it is off.
+        let mark = crate::provenance::MARK_OUTPUTS;
+        assert_eq!(imaging::read_png_text(&png).iter().any(|(k, v)| k == "XML:com.adobe.xmp" && v.contains("Iptc4xmpExt:DigitalSourceType")), mark);
         let jpg = encode_output(&img, OutputFormat::Jpeg, &rec, None).unwrap();
         assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
         let webp = encode_output(&img, OutputFormat::Webp, &rec, None).unwrap();
         assert_eq!(&webp[..4], b"RIFF");
-        for f in [&jpg, &webp] {
-            assert!(f.windows(17).any(|w| w == b"DigitalSourceType"));
+        for f in [&png, &jpg, &webp] {
+            assert_eq!(f.windows(17).any(|w| w == b"DigitalSourceType"), mark);
         }
     }
 

@@ -58,8 +58,6 @@ number and its unit (224 Mo, 12 Go, 3 px, 20 s).
 - stage.doing*From, composer.painted*, composer.editingName/expanding/addingAtMarks: {name} is a bare "image 2", which in French needs an article ("de l'image 2"). Written with a colon instead: "Modification : {name}", "Modification de la zone peinte : {name}". Same idea for stage.linkFrom ("source : {names}") and stage.linkNewSeedOf ("nouvelle graine, source : {names}"), and composer.editTitleShown ("Modifier l'image affichée ({name})").
 - layerDoc.colour* / inpaint.colour*: masculine colour nouns (rouge, bleu, vert, jaune), used as "les marques en {colour}" so they never need agreement.
 - layers.objectShadow: "{name} (ombre)" — no colon, since layer names can become file names.
-- aiCheck.markedAs / saysItIs: "Marquée comme {what}" / "Se décrit comme {what}"; the source* fragments are feminine (une image): "créée avec l'IA générative", "une capture d'écran"…
-- aiCheck.contentCredentials: kept in English (standard name); aiCheck.c2paPresent "Présents (non vérifiés ici)".
 - settings.idleUnload: "Libérer la carte graphique après inactivité (minutes)" (label whose value is minutes).
 - settings.prefixCache8bit: "8 bits".
 - logic.minutesAgo / hoursAgo / daysAgo: "il y a {count} min / h / j". Durations: "{seconds} s", "{minutes} min {seconds} s".

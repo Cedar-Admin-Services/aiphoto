@@ -52,8 +52,6 @@
 - logic.planRenderOutput(Via): "render {work} → file {out}" ("output" rendered as the saved file); sizeMenus.output: "File {width}×{height}…".
 - remote.openOnDevice: iOS "Condividi → Aggiungi alla schermata Home"; Android Chrome "Aggiungi a schermata Home".
 - phoneStage.holdToSave: iOS menu item "Salva in Foto".
-- settings.supportText: "tip" → "una piccola donazione".
-- aiCheck.markedAs / saysItIs: "Indicata come {what}" / "Dichiara di essere {what}" (image = feminine); source phrases written to fit after both.
 - promptTips example prompts are translated (the point of each still holds); text drawn in the image ("NIGHT JAZZ", "24 OCTOBER", "Friday 24 October · Teatro Verdi · 21:00", ‘KOKON CAFÉ’) left in English. These prompts were generated in English, so the shown images match the English text, not the Italian one.
 - promptTips.textLesson: "In Qualità scegli Qualità (2K nativo)".
 - promptTips.checklist: "Promemoria" rather than "Checklist".

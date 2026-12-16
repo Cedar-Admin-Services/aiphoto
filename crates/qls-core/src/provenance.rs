@@ -8,6 +8,12 @@
 
 use crate::store::GenerationRecord;
 
+/// Whether saved images carry the AI marking (the XMP below and the invisible watermark,
+/// engine.rs `mark`). Off in this fork: it runs in South Africa, where the EU AI Act's Article 50
+/// does not apply (decided 2026-12-16). Reading the marks of other images (`check`,
+/// `declared_ai_type`) still works.
+pub const MARK_OUTPUTS: bool = false;
+
 const IPTC_TYPES: &str = "http://cv.iptc.org/newscodes/digitalsourcetype/";
 const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 

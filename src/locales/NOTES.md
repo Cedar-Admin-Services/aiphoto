@@ -30,12 +30,6 @@ layers.blend: name of the layer "Blend into scene" makes.
 lora.strength: how strongly the LoRA affects the image (slider 0–200 %)
 lora.triggerWordsNone: placeholder of the empty trigger-words field ("none" = no trigger words)
 lora.sizeFrom: {size} = file size, {source} = path of the file the user picked
-aiCheck.markedAs: {what} is one of the aiCheck.source* phrases (or aiCheck.madeWithAi); keep those phrases grammatically fitting after "Marked as"
-aiCheck.saysItIs: {what} is one of the aiCheck.source* phrases, or a raw IPTC term when unknown; fits after "Says it is"
-aiCheck.source*: IPTC Digital Source Type in plain words; lowercase fragments inserted into aiCheck.markedAs / aiCheck.saysItIs
-aiCheck.watermarkKokon: "reads" = the text decoded from the watermark; TrustMark is a product name
-aiCheck.c2paNone: "None" = no Content Credentials (C2PA) in the file
-aiCheck.contentCredentials: name of the C2PA standard ("Content Credentials"); may stay in English
 advanced.seedRandom: placeholder of the empty seed field (a random seed is used)
 advanced.referenceDetail: how detailed the reference (source) images given to the model are; options "1 MP" / "Full"
 advanced.referenceDetailFull: full resolution of the reference images

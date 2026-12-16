@@ -1,9 +1,8 @@
-import { Activity, Copy, Cpu, Download, FolderOpen, HardDrive, Heart, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, UserRound, Users as UsersIcon, X } from "lucide-react";
+import { Activity, Copy, Cpu, Download, FolderOpen, HardDrive, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, UserRound, Users as UsersIcon, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, isAdmin } from "../lib/api";
 import { AccountSettings, UsersSettings } from "./Users";
-import { AiMarkingCard } from "./AiCheck";
 import { native } from "../lib/native";
 import { inBrowser } from "../lib/platform";
 import { getState, openModelSetup, refreshStatus, setState, startTour, toastError, toastInfo, useStore } from "../lib/store";
@@ -18,54 +17,8 @@ import type { AppConfig, Check, InstallStatus, MacBenchState, ModelProfile, Mode
 import { IconButton, Seg, Switch } from "./ui";
 import { autoCheckEnabled, checkForUpdate } from "../lib/updates";
 
-const REPO_URL = "https://github.com/GabrieleLozupone/kokon";
-const SUPPORT_URL = "https://kokon.app/support/";
 /** Where testers paste their Mac engine bench report. */
 const BENCH_DISCUSSION_URL = "https://github.com/GabrieleLozupone/kokon/discussions/43";
-
-/** Top of Settings → General: where Kokon lives. */
-export function RepoCard() {
-  return (
-    <div className="repo-card">
-      <GitHubMark />
-      <div className="body">
-        <strong>{t("settings.openSourceTitle")}</strong>
-        <span className="muted">{t("settings.openSourceText")}</span>
-      </div>
-      <button className="btn primary" onClick={() => native.openLink(REPO_URL).catch(toastError)}>
-        {t("settings.openGitHub")}
-      </button>
-    </div>
-  );
-}
-
-/** Under the repository card: one quiet way to tip, no prompts anywhere else. */
-export function SupportCard() {
-  return (
-    <div className="repo-card support-card">
-      <Heart size={22} className="support-mark" aria-hidden />
-      <div className="body">
-        <strong>{t("settings.supportTitle")}</strong>
-        <span className="muted">{t("settings.supportText")}</span>
-      </div>
-      <button className="btn" onClick={() => native.openLink(SUPPORT_URL).catch(toastError)}>
-        {t("settings.support")}
-      </button>
-    </div>
-  );
-}
-
-/** GitHub's mark (Octicons mark-github, MIT); lucide no longer ships brand icons. */
-function GitHubMark() {
-  return (
-    <svg className="github-mark" viewBox="0 0 16 16" width="26" height="26" aria-hidden>
-      <path
-        fill="currentColor"
-        d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"
-      />
-    </svg>
-  );
-}
 
 type Tab = "general" | "models" | "lora" | "performance" | "devices" | "users" | "account" | "diagnostics";
 const TABS: Tab[] = ["general", "models", "lora", "performance", "devices", "users", "account", "diagnostics"];
@@ -447,11 +400,8 @@ export function Settings() {
 
           {tab === "general" && (
             <>
-              <RepoCard />
-              <SupportCard />
               {admin && (
                 <>
-                  <AiMarkingCard />
                   <PathField label={t("settings.saveImagesTo")} value={cfg.outputDir} folder open onChange={(v) => set({ outputDir: v })} />
                   <div className="field-row">
                     <span>{t("settings.projectFolders")}</span>
