@@ -654,9 +654,9 @@ async fn enhancer_defaults() -> Json<Value> {
     Json(json!({ "t2i": enhancer::T2I_SYSTEM_PROMPT, "edit": enhancer::EDIT_SYSTEM_PROMPT, "compose": enhancer::COMPOSE_SYSTEM_PROMPT, "max_chars": enhancer::MAX_SYSTEM_PROMPT_CHARS }))
 }
 
-async fn put_config(State(s): St, Extension(caller): Extension<Caller>, Json(mut cfg): Json<AppConfig>) -> ApiResult<Json<Value>> {
+async fn put_config(State(s): St, Extension(caller): Extension<Caller>, Extension(Who(me)): Extension<Who>, Json(mut cfg): Json<AppConfig>) -> ApiResult<Json<Value>> {
     if caller == Caller::Browser {
-        cfg.keep_computer_settings(&s.engine.config());
+        cfg.keep_computer_settings(&s.engine.config(), me.is_admin());
     }
     let restart = s.engine.set_config(cfg)?;
     let st = s.engine.server.status();

@@ -903,14 +903,17 @@ impl AppConfig {
     }
 
     /// A save from a browser (another device) changes the app's settings, not the computer's:
-    /// folders, model files, ports, engine arguments and network access keep their values in
-    /// `current`. Those take a path on the server or decide what runs there, and only the
-    /// desktop app (or the config file) sets them.
-    pub fn keep_computer_settings(&mut self, current: &AppConfig) {
-        self.sdcpp_dir = current.sdcpp_dir.clone();
-        self.output_dir = current.output_dir.clone();
-        self.profiles = current.profiles.clone();
-        self.active_profile = current.active_profile.clone();
+    /// ports, engine arguments and network access keep their values in `current` (a wrong port
+    /// would lock every browser out). Folders and model files too, unless `admin`: on a server
+    /// with no screen an admin's browser is the only place to choose the model (users.rs; before,
+    /// a model chosen there was answered "saved" and silently put back, 2026-12-16).
+    pub fn keep_computer_settings(&mut self, current: &AppConfig, admin: bool) {
+        if !admin {
+            self.sdcpp_dir = current.sdcpp_dir.clone();
+            self.output_dir = current.output_dir.clone();
+            self.profiles = current.profiles.clone();
+            self.active_profile = current.active_profile.clone();
+        }
         self.extra_server_args = current.extra_server_args.clone();
         self.server_port = current.server_port;
         self.service_port = current.service_port;
@@ -1406,9 +1409,17 @@ mod tests {
         sent.remote_access = false;
         sent.remote_port = 40001;
         sent.flash_attention = !current.flash_attention;
-        sent.keep_computer_settings(&current);
+        let mut admin = sent.clone();
+        sent.keep_computer_settings(&current, false);
         let mut expected = current.clone();
         expected.flash_attention = sent.flash_attention;
         assert_eq!(sent, expected, "only the app setting changed");
+        // An admin's browser chooses the model and folders; ports, network and engine arguments stay.
+        admin.active_profile = "user".into();
+        admin.keep_computer_settings(&current, true);
+        assert_eq!((admin.active_profile.as_str(), admin.sdcpp_dir.as_path(), admin.output_dir.as_path()), ("user", Path::new("/tmp/evil"), Path::new("/etc")));
+        assert_eq!(admin.profiles[0].diffusion_model, PathBuf::from("/etc/passwd"));
+        assert_eq!((admin.service_port, admin.remote_port, admin.remote_access), (current.service_port, current.remote_port, current.remote_access));
+        assert_eq!(admin.extra_server_args, current.extra_server_args);
     }
 }

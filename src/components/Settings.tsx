@@ -23,14 +23,23 @@ const BENCH_DISCUSSION_URL = "https://github.com/GabrieleLozupone/kokon/discussi
 type Tab = "general" | "models" | "lora" | "performance" | "devices" | "users" | "account" | "diagnostics";
 const TABS: Tab[] = ["general", "models", "lora", "performance", "devices", "users", "account", "diagnostics"];
 
-/** Browser: what the computer running Kokon has set (only its desktop app changes folders and files). */
+/** A folder or file on the computer running Kokon. A browser has no picker for that computer's
+ * disk: an admin types the path, anyone else only sees it. */
 function PathField(props: { label: string; value: string; onChange: (v: string) => void; folder?: boolean; extensions?: string[]; open?: boolean }) {
-  if (inBrowser) {
+  if (inBrowser && !isAdmin()) {
     return (
       <div className="field">
         <span>{props.label}</span>
         <span className="muted">{t("settings.pathOnServer", { path: props.value || "—" })}</span>
       </div>
+    );
+  }
+  if (inBrowser) {
+    return (
+      <label className="field">
+        <span>{props.label}</span>
+        <input className="input" type="text" value={props.value} onChange={(e) => props.onChange(e.target.value)} spellCheck={false} />
+      </label>
     );
   }
   return (

@@ -319,7 +319,7 @@ impl Sessions {
 /// needs, minus what takes a path on the server (`/inputs/import`, `/models/scan`, exports,
 /// `/loras` add, `/luts/import`, `/image-info`), the scripting endpoints that accept paths
 /// (`/generate`, `/edit`...), `/shutdown` and the network settings (`/remote`). Jobs and plans
-/// are also checked by [`stored_sources_only`]; config saves by `AppConfig::keep_computer_settings`.
+/// are also checked by [`stored_sources_only`]; config saves by `AppConfig::keep_computer_settings` (an admin's browser may choose the model and folders).
 #[allow(clippy::match_like_matches_macro)]
 pub fn browser_allowed(method: &str, path: &str) -> bool {
     let seg: Vec<&str> = path.trim_matches('/').split('/').collect();

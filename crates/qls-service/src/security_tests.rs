@@ -264,7 +264,9 @@ async fn browser_settings_saves_keep_the_computers_settings() {
     let r = send(&a, "PUT", "/api/v1/config", &[c, CSRF], Some(sent)).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let after = f.state.engine.config();
-    assert_eq!(after.sdcpp_dir, before.sdcpp_dir);
+    // An admin's browser chooses the model folder (a server with no screen has no other place);
+    // engine arguments and network access stay the computer's.
+    assert_eq!(after.sdcpp_dir, std::path::PathBuf::from("/tmp/elsewhere"));
     assert_eq!(after.extra_server_args, before.extra_server_args);
     assert!(!after.remote_access);
     assert_eq!(after.flash_attention, !before.flash_attention, "an app setting does change");
