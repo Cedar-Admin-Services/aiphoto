@@ -4,14 +4,15 @@
 
 import { PhotoReview } from "./PhotoReview";
 import { StatusTint } from "./StatusTint";
-import { Check, ChevronLeft, EyeOff, Plus, Settings, SquarePen, Trash2, X } from "lucide-react";
+import { inBrowser } from "../lib/platform";
+import { Check, ChevronLeft, EyeOff, LogOut, Plus, Settings, SquarePen, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { urls } from "../lib/api";
 import { haptic } from "../lib/haptics";
 import { projectTitle, timeAgo } from "../lib/logic";
 import { native } from "../lib/native";
-import { deleteProject, deleteProjects, newProject, renameProject, setState, switchProject, useStore, type ProjectMeta } from "../lib/store";
+import { deleteProject, deleteProjects, newProject, renameProject, setState, signOut, switchProject, useStore, type ProjectMeta } from "../lib/store";
 import { Composer } from "./Composer";
 import { DevelopImg } from "./Develop";
 import { ExpandEditor } from "./ExpandEditor";
@@ -234,6 +235,11 @@ function Library() {
           <button className={`glass-btn ${privateMode ? "on" : ""}`} title={privateMode ? t("phoneApp.privateOnTooltip") : t("phoneApp.privateOffTooltip")} aria-label={t("phoneApp.privateMode")} aria-pressed={privateMode} onClick={togglePrivateMode}>
             <EyeOff size={19} />
           </button>
+          {inBrowser && (
+            <button className="glass-btn" title={t("settings.signOut")} aria-label={t("settings.signOut")} onClick={signOut}>
+              <LogOut size={19} />
+            </button>
+          )}
           <button className="glass-btn" title={t("phoneApp.settings")} aria-label={t("phoneApp.settings")} onClick={() => setState({ overlay: "settings" })}>
             <Settings size={19} />
           </button>

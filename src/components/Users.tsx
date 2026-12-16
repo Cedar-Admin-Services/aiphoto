@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
 import { api, currentUser, type UserAccount } from "../lib/api";
 import { t } from "../lib/i18n";
 import { native } from "../lib/native";
-import { toastError, toastInfo } from "../lib/store";
+import { signOut, toastError, toastInfo } from "../lib/store";
 import { IconButton } from "./ui";
 
 const roleLabel = (r: UserAccount["role"]) => (r === "admin" ? t("users.roleAdmin") : t("users.roleUser"));
@@ -179,7 +179,7 @@ export function AccountSettings() {
       {me && (
         <div className="field-row">
           <span>{t("users.signedInAs", { name: me.name, role: roleLabel(me.role) })}</span>
-          <button className="btn" onClick={() => api.logout().then(() => location.reload(), toastError)}>
+          <button className="btn" onClick={signOut}>
             {t("settings.signOut")}
           </button>
         </div>

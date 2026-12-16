@@ -1,14 +1,14 @@
 // The top bar: the project's title, then undo/redo, the update pill, the status capsule,
 // private mode, the Help menu (shortcuts, video guides, prompt tips) and (only while the sidebar is hidden) Settings, then the window's
 // buttons. Its own file so the launch video (marketing/video) shows the same bar.
-import { ArrowDownToLine, CircleHelp, CirclePlay, EyeOff, Hourglass, Keyboard, Lightbulb, PanelLeft, Redo2, Settings, SquarePen, Undo2 } from "lucide-react";
+import { ArrowDownToLine, CircleHelp, CirclePlay, EyeOff, Hourglass, Keyboard, Lightbulb, LogOut, PanelLeft, Redo2, Settings, SquarePen, Undo2 } from "lucide-react";
 import { formatDuration, queueAhead } from "../lib/logic";
 import type { ReactNode } from "react";
 import { api } from "../lib/api";
 import { native } from "../lib/native";
 import { haptic } from "../lib/haptics";
-import { isNarrow, shortcut } from "../lib/platform";
-import { getState, isMissingModel, newProject, openModelSetup, redoVersion, refreshStatus, setPrivateMode, setState, toastError, undoKey, undoVersion, useStore } from "../lib/store";
+import { inBrowser, isNarrow, shortcut } from "../lib/platform";
+import { getState, isMissingModel, newProject, openModelSetup, redoVersion, refreshStatus, setPrivateMode, setState, signOut, toastError, undoKey, undoVersion, useStore } from "../lib/store";
 import { installUpdate } from "../lib/updates";
 import { SilkSpin } from "./Cocoon";
 import { ProjectTitle, Wordmark } from "./Sidebar";
@@ -204,6 +204,11 @@ export function TopBar() {
         {!needsSetup && <PrivateToggle />}
         <HelpMenu />
         {/* Settings lives at the foot of the sidebar; here only while the sidebar is hidden. */}
+        {(!sidebar || needsSetup) && inBrowser && (
+          <IconButton title={t("settings.signOut")} onClick={signOut}>
+            <LogOut size={18} />
+          </IconButton>
+        )}
         {(!sidebar || needsSetup) && (
           <IconButton title={t("topBar.settings")} onClick={() => setState({ overlay: "settings" })}>
             <Settings size={18} />

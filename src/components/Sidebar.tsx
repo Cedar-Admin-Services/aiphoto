@@ -1,9 +1,10 @@
-import { Check, ChevronDown, Folder, FolderOpen, Images, ListChecks, PanelLeftClose, Pencil, Settings, SquarePen, Trash2, Users, X } from "lucide-react";
+import { Check, ChevronDown, Folder, FolderOpen, Images, ListChecks, LogOut, PanelLeftClose, Pencil, Settings, SquarePen, Trash2, Users, X } from "lucide-react";
+import { inBrowser } from "../lib/platform";
 import { useEffect, useState } from "react";
 import { urls } from "../lib/api";
 import { dayGroup, projectTitle, timeAgo } from "../lib/logic";
 import { native } from "../lib/native";
-import { deleteProject, deleteProjects, myId, newProject, renameProject, setEveryone, setState, switchProject, useStore } from "../lib/store";
+import { deleteProject, deleteProjects, myId, newProject, renameProject, setEveryone, setState, signOut, switchProject, useStore } from "../lib/store";
 import { IconButton, NameField, Switch } from "./ui";
 import { KokonMark } from "./Welcome";
 import { t } from "../lib/i18n";
@@ -238,6 +239,11 @@ export function Sidebar() {
         </div>
       )}
       <div className="side-foot">
+        {inBrowser && (
+          <IconButton title={t("settings.signOut")} onClick={signOut}>
+            <LogOut size={18} />
+          </IconButton>
+        )}
         <button className={`side-item settings ${overlay === "settings" ? "on" : ""}`} onClick={() => setState({ overlay: "settings" })}>
           <Settings size={18} /> {t("sidebar.settings")}
         </button>

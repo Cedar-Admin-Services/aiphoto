@@ -907,6 +907,11 @@ export async function refreshLoras() {
   }
 }
 
+/** Browser: signs this browser out and goes back to the sign-in. */
+export function signOut() {
+  api.logout().then(() => location.reload(), toastError);
+}
+
 /** Admins: shows every account's projects and images, or only their own. */
 export function setEveryone(on: boolean) {
   everyone = on;
