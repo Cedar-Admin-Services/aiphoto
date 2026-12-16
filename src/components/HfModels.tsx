@@ -138,7 +138,6 @@ export function HfModels({ profiles, onChanged }: { profiles: ModelProfile[]; on
           {added.map((p) => (
             <li key={p.id}>
               <span className="hf-name">{p.displayName}</span>
-              {p.model === "ideogram-4.6" && <span className="hf-tag">{t("hf.newOnly")}</span>}
               <button className="btn" disabled={busy} onClick={() => remove(p)}>
                 <Trash2 size={14} /> {t("common.remove")}
               </button>

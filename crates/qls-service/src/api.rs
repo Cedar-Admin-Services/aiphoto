@@ -298,7 +298,7 @@ async fn status(State(s): St, Extension(Who(me)): Extension<Who>) -> Json<Value>
             "cancel_generating": srv.capabilities.as_ref().map(|c| c.img_feature("cancel_generating")),
             "samplers": srv.capabilities.as_ref().map(|c| c.samplers.clone()).unwrap_or_default(),
             "schedulers": srv.capabilities.as_ref().map(|c| c.schedulers.clone()).unwrap_or_default(),
-            "upscale": srv.capabilities.as_ref().map(|c| c.upscale),
+            "upscale": srv.capabilities.as_ref().map(|c| c.upscale || c.generation_model_selection),
             "text_generation": srv.capabilities.as_ref().map(|c| c.text_generation),
         },
         "upscaler": { "model": cfg.upscaler().map(|u| u.0).unwrap_or_else(|| cfg.upscaler_model.clone()), "available": cfg.upscaler_file().is_some() },
@@ -2096,16 +2096,9 @@ fn add_hf_profile(engine: &qls_core::engine::Engine, job: &HfJob) -> Result<Stri
         ..official.clone()
     };
     if ideogram {
-        // New images only: the engine has no input for Ideogram 4.6's reference images.
+        // Edits work too (Ideogram 4.6's reference images); no transparent output.
         profile.recommended_settings = RecommendedSettings::ideogram_46();
-        profile.capabilities = ProfileCapabilities {
-            text_to_image: true,
-            edit: false,
-            multi_reference: false,
-            inpaint: false,
-            outpaint: false,
-            alpha: false,
-        };
+        profile.capabilities = ProfileCapabilities { alpha: false, ..Default::default() };
     }
     let mut c = engine.config();
     c.profiles.push(profile);

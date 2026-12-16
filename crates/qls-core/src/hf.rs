@@ -425,6 +425,8 @@ pub fn quantization(model: &str, bf16_bytes: u64, vram_mib: Option<u64>) -> (Str
             "^layers.*adaln_modulation.*weight",
             "layers.*attention.o.*weight",
             "layers.*attention.qkv.*weight",
+            // 4.6 keeps q, k, v and the output apart (attention.to_q … to_out.0); 4.0 fuses them.
+            "layers.*attention.to_.*weight",
             "layers.*feed_forward.*weight",
         ]
         .map(|r| format!("{r}={t}"))

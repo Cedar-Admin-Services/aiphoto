@@ -1579,6 +1579,7 @@ impl Engine {
             }
 
             // 5. Submit and follow.
+            caps.adapt(&mut sd_req);
             let mut lines = self.server.subscribe_lines();
             let detailed = self.server.status().owned;
             let submitted = Instant::now();
@@ -1943,6 +1944,8 @@ impl Engine {
         let input = if how.prescale { pipeline::prescale_size(size, target, 4) } else { size };
         let Some(ep) = pipeline::esrgan_plan(input, target, 4) else { return Ok(None) };
         let tile_px = how.tile;
+        // Its file, for engines that load it in a DGL job (sdcpp::upscale_script).
+        let model_path = self.config().upscaler().filter(|(n, _)| n == upscaler).map(|(_, p)| p);
         let c = content.clone();
         let input = Arc::new(blocking(move || Ok(imaging::resize(&c, ep.input.width, ep.input.height))).await?);
         let mut stitcher = pipeline::Stitcher::new(ep.input);
@@ -1954,7 +1957,7 @@ impl Engine {
             self.check_cancel(id)?;
             let (inp, t) = (input.clone(), *tile);
             let png = blocking(move || pipeline::tile_png_b64(&inp, &t)).await?;
-            let resp = client.upscale(&UpscaleRequest { image: png, upscaler: Some(upscaler.to_string()), tile_size: (tile_px > 0).then_some(tile_px), output_format: "png".into() }).await?;
+            let resp = client.upscale(&UpscaleRequest { image: png, upscaler: Some(upscaler.to_string()), tile_size: (tile_px > 0).then_some(tile_px), output_format: "png".into(), model_path: model_path.clone() }).await?;
             let up = blocking(move || imaging::decode_engine_image(&crate::sdcpp::b64_decode(&resp.images[0].b64_json)?, pipeline::ESRGAN_MAX_OUTPUT_SIDE)).await?;
             stitcher.add(tile, &up)?;
             let done = k as u32 + 1;

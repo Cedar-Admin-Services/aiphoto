@@ -203,6 +203,11 @@ pub struct Capabilities {
     /// Whether `/sdcpp/v1/text_gen` works with the loaded model (Kokon's engine builds only).
     #[serde(default)]
     pub text_generation: bool,
+    /// Set by stable-diffusion.cpp since its DGL rewrite (2026-11), which removed
+    /// `POST /sdcpp/v1/upscale`: such a server upscales with a DGL job instead
+    /// ([`SdcppClient::upscale`]).
+    #[serde(default)]
+    pub generation_model_selection: bool,
     /// The server's own name when it is not sd-server: `kokon-engine-mac` (Kokon's Mac engine).
     #[serde(default)]
     pub engine: String,
@@ -239,8 +244,19 @@ impl Capabilities {
     }
     /// True when `name` is a model-backed upscaler the server can load (hires and,
     /// if `image` is set, the standalone upscale endpoint).
+    /// Leaves out what the server no longer takes. Since its DGL rewrite, stable-diffusion.cpp
+    /// rejects `image_preprocess` and `ref_image_args`: it fits the init image and mask to the
+    /// canvas (Kokon's are already that size), keeps Ideogram 4.6's references at their own
+    /// size, and encodes Qwen-Image 2.1's at the output's area (Full reference detail).
+    pub fn adapt(&self, req: &mut ImgGenRequest) {
+        if self.generation_model_selection {
+            req.image_preprocess.clear();
+            req.ref_image_args = None;
+        }
+    }
+
     pub fn has_upscaler(&self, name: &str, image: bool) -> bool {
-        self.upscalers.iter().any(|u| u.model && u.name == name && (!image || u.image_upscale))
+        self.upscalers.iter().any(|u| u.model && u.name == name && (!image || u.image_upscale || self.generation_model_selection))
     }
     /// True when the loaded diffusion model is the file we expect (path compare is
     /// case/slash-insensitive, since Windows paths come back with forward slashes).
@@ -317,6 +333,19 @@ pub struct UpscaleRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tile_size: Option<u32>,
     pub output_format: String,
+    /// The upscaler's file, for servers without the upscale endpoint (DGL jobs load it by path).
+    #[serde(skip)]
+    pub model_path: Option<std::path::PathBuf>,
+}
+
+/// DGL script for one upscale on servers without `POST /sdcpp/v1/upscale` (stable-diffusion.cpp
+/// since its DGL rewrite): the same steps as its built-in `upscale.dgl` template, on PNG bytes.
+pub fn upscale_script(model_path: &std::path::Path, tile_size: Option<u32>) -> String {
+    let path = serde_json::to_string(&model_path.to_string_lossy()).unwrap_or_default();
+    let tile = tile_size.filter(|t| *t > 0).map(|t| format!(", tile_size = {t}")).unwrap_or_default();
+    format!(
+        "fn main(input_image) {{\n    model = load_upscaler({path}{tile})\n    image = upscale(model, image::decode(input_image, channels = 3))\n    return image::encode(image, format = \"png\")\n}}\n"
+    )
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -510,7 +539,10 @@ impl SdcppClient {
                 }
                 Ok(resp)
             }
-            404 => Err(AppError::new(ErrorCode::Unsupported, "This sd-server build has no upscale endpoint.").detail(text)),
+            404 => match &req.model_path {
+                Some(path) => self.upscale_dgl(req, path).await,
+                None => Err(AppError::new(ErrorCode::Unsupported, "This sd-server build has no upscale endpoint.").detail(text)),
+            },
             400 => Err(AppError::new(ErrorCode::MalformedRequest, "The upscaler rejected the image.").detail(server_error())),
             _ => Err(AppError::new(ErrorCode::GenerationFailed, "The upscaler failed.").detail(format!("HTTP {status}: {}", server_error()))),
         }
@@ -584,6 +616,40 @@ impl SdcppClient {
             }
             if cancelled() {
                 return Err(cancel_err());
+            }
+        }
+    }
+
+    /// [`Self::upscale`] as a DGL job ([`upscale_script`]), polled until it ends.
+    async fn upscale_dgl(&self, req: &UpscaleRequest, path: &std::path::Path) -> Result<UpscaleResponse, AppError> {
+        let failed = |detail: String| AppError::new(ErrorCode::GenerationFailed, "The upscaler failed.").detail(detail);
+        let body = serde_json::json!({
+            "source": upscale_script(path, req.tile_size),
+            "inputs": { "input_image": { "type": "bytes", "value": req.image } },
+        });
+        let r = self.http.post(format!("{}/sdcpp/v1/dgl/jobs", self.base)).json(&body).timeout(Duration::from_secs(60)).send().await.map_err(unavailable)?;
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap_or_default();
+        if status != 200 && status != 202 {
+            return Err(failed(format!("HTTP {status}: {}", &text[..text.len().min(500)])));
+        }
+        let id = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["id"].as_str().map(str::to_owned)).ok_or_else(|| failed(format!("no job id: {text}")))?;
+        let started = std::time::Instant::now();
+        loop {
+            let r = self.http.get(format!("{}/sdcpp/v1/jobs/{}", self.base, id)).timeout(Duration::from_secs(60)).send().await.map_err(unavailable)?;
+            let v: serde_json::Value = r.json().await.map_err(|e| failed(e.to_string()))?;
+            match v["status"].as_str().unwrap_or("") {
+                "completed" => {
+                    let media = v["result"]["media"].as_array().and_then(|m| m.iter().find(|i| i["b64_json"].is_string()));
+                    let b64 = media.and_then(|m| m["b64_json"].as_str()).ok_or_else(|| AppError::new(ErrorCode::GenerationFailed, "The upscaler returned no image."))?;
+                    return Ok(UpscaleResponse { images: vec![JobImage { index: 0, b64_json: b64.to_string() }], upscaler: req.upscaler.clone().unwrap_or_default(), scale: 0, width: 0, height: 0 });
+                }
+                "failed" | "cancelled" => return Err(failed(v["error"]["message"].as_str().unwrap_or("the job stopped").to_string())),
+                _ if started.elapsed() > Duration::from_secs(600) => {
+                    let _ = self.cancel(&id).await;
+                    return Err(failed("no result in 10 minutes".into()));
+                }
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
             }
         }
     }
@@ -832,7 +898,7 @@ mod tests {
 
     #[test]
     fn upscale_request_and_response() {
-        let r = UpscaleRequest { image: "AAA".into(), upscaler: Some("RealESRGAN_x4plus".into()), tile_size: None, output_format: "png".into() };
+        let r = UpscaleRequest { image: "AAA".into(), upscaler: Some("RealESRGAN_x4plus".into()), tile_size: None, output_format: "png".into(), model_path: None };
         assert_eq!(serde_json::to_value(&r).unwrap(), serde_json::json!({"image": "AAA", "upscaler": "RealESRGAN_x4plus", "output_format": "png"}));
         let resp: UpscaleResponse = serde_json::from_str(
             r#"{"images":[{"index":0,"b64_json":"iVBOR"}],"upscaler":"RealESRGAN_x4plus","scale":4,"repeats":1,"width":5504,"height":3072,"output_format":"png"}"#,
@@ -840,6 +906,28 @@ mod tests {
         .unwrap();
         assert_eq!((resp.scale, resp.width, resp.height), (4, 5504, 3072));
         assert_eq!(resp.images[0].b64_json, "iVBOR");
+    }
+
+    #[test]
+    fn newer_engines_upscale_with_a_script() {
+        // stable-diffusion.cpp since its DGL rewrite: upscalers listed without `image_upscale`,
+        // and `generation_model_selection` set.
+        let caps: Capabilities = serde_json::from_str(r#"{"generation_model_selection":true,"upscalers":[{"name":"Lanczos","model":false},{"name":"4xNomos2_hq_mosr","model":true}]}"#).unwrap();
+        assert!(caps.has_upscaler("4xNomos2_hq_mosr", true));
+        assert!(!caps.has_upscaler("Lanczos", true));
+        let old: Capabilities = serde_json::from_str(r#"{"upscalers":[{"name":"4xNomos2_hq_mosr","model":true}]}"#).unwrap();
+        assert!(!old.has_upscaler("4xNomos2_hq_mosr", true), "an engine with neither cannot run it");
+        let s = upscale_script(std::path::Path::new(r#"/m/up "x"/4x.safetensors"#), Some(512));
+        assert!(s.contains(r#"load_upscaler("/m/up \"x\"/4x.safetensors", tile_size = 512)"#), "{s}");
+        assert!(s.contains("image::decode(input_image, channels = 3)") && s.contains(r#"image::encode(image, format = "png")"#));
+        assert!(!upscale_script(std::path::Path::new("/a"), None).contains("tile_size"));
+        // Edits leave out the image rules it rejects; older engines keep them.
+        let mut req = ImgGenRequest { image_preprocess: vec!["target=ref,mode=none".into()], ref_image_args: Some("resize_before_vae=false".into()), ..Default::default() };
+        old.adapt(&mut req);
+        assert_eq!((req.image_preprocess.len(), req.ref_image_args.is_some()), (1, true));
+        caps.adapt(&mut req);
+        let v = serde_json::to_value(&req).unwrap();
+        assert!(v.get("image_preprocess").is_none() && v.get("ref_image_args").is_none(), "{v}");
     }
 
     #[test]

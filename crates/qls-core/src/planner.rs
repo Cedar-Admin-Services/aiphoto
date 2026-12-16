@@ -417,6 +417,12 @@ pub struct Plan {
     /// Exact noise schedule (Turbo's); empty when no diffusion runs.
     #[serde(default)]
     pub custom_sigmas: Vec<f32>,
+    /// The engine's own scheduler, when it computes the schedule ([`crate::config::Schedule::engine_scheduler`]).
+    #[serde(default)]
+    pub scheduler: Option<String>,
+    /// How the model is prompted (its profile's).
+    #[serde(default)]
+    pub prompt_style: crate::config::PromptStyle,
     /// Reference size policy of edits and combines (None for the other modes and in records
     /// of older versions, which always encoded references at the output's area).
     #[serde(default)]
@@ -783,10 +789,20 @@ impl crate::config::Schedule {
         }
     }
 
-    /// The sigmas sent to sd-server for an image of `size`, `steps() + 1` values ending at 0.
-    /// Logit-normal: the engine's own `LogitNormalScheduler` (Kokon's sd.cpp fork,
-    /// runtime/denoiser.hpp) with Ideogram's clamps (logSNR -15..18), its mean computed here
-    /// because the engine's resolution shift is fixed at alpha 0.5 and 4.6 uses 0.25.
+    /// The engine's scheduler, named instead of sending sigmas. Logit-normal: sd-server accepts
+    /// only custom sigmas that end at 0, and Ideogram 4.6's end at the clamp; its own
+    /// `logit_normal` scheduler runs 4.6's values (leejet/stable-diffusion.cpp#2565).
+    pub fn engine_scheduler(&self) -> Option<&'static str> {
+        match self {
+            Self::QwenTurbo => None,
+            Self::LogitNormal { .. } => Some("logit_normal"),
+        }
+    }
+
+    /// The sigmas of an image of `size`, `steps() + 1` values: Turbo's are sent to sd-server.
+    /// Logit-normal: what stable-diffusion.cpp's `LogitNormalScheduler` (runtime/denoiser.hpp)
+    /// runs for Ideogram 4.6: Ideogram's clamps (logSNR -15..18), alpha 0.25, the last step at
+    /// the clamp, not 0.
     pub fn sigmas(&self, size: Size) -> Vec<f32> {
         match *self {
             Self::QwenTurbo => TURBO_SIGMAS.to_vec(),
@@ -801,13 +817,11 @@ impl crate::config::Schedule {
                     mu + alpha * ((size.width as f64 * size.height as f64) / (512.0 * 512.0)).ln();
                 let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
                 let (lo, hi) = (sigmoid(0.5 * -15.0), sigmoid(0.5 * 18.0));
-                let mut s: Vec<f32> = (0..=n)
+                (0..=n)
                     .map(|i| {
                         (sigmoid(mean - std * ndtri(i as f64 / n as f64))).clamp(lo, hi) as f32
                     })
-                    .collect();
-                s[n as usize] = 0.0;
-                s
+                    .collect()
             }
         }
     }
@@ -1436,7 +1450,9 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
         upscaler: inputs.upscaler.clone(),
         upscale_tile: if inputs.upscale_tile > 0 { inputs.upscale_tile } else { LARGE_UPSCALE_TILE },
         upscale,
-        custom_sigmas: if quick_upscale { Vec::new() } else { rec.schedule.sigmas(working.canvas) },
+        custom_sigmas: if quick_upscale || rec.schedule.engine_scheduler().is_some() { Vec::new() } else { rec.schedule.sigmas(working.canvas) },
+        scheduler: rec.schedule.engine_scheduler().filter(|_| !quick_upscale).map(Into::into),
+        prompt_style: rec.prompt_style,
         vae_tile,
         reference_detail: matches!(mode, ResolvedMode::Edit | ResolvedMode::MultiReference | ResolvedMode::Compose | ResolvedMode::Inpaint).then(|| adv.reference_detail.unwrap_or_default()),
     })
@@ -1445,17 +1461,18 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
 #[cfg(test)]
 mod tests {
     #[test]
-    fn ideogram_samples_its_own_schedule_and_makes_new_images_only() {
+    fn ideogram_samples_its_own_schedule_and_edits() {
         let rec = RecommendedSettings::ideogram_46();
         // Reference: ideogram-oss/ideogram4.6 scheduler.py (get_schedule_for_resolution, preset
-        // V4_6_TURBO_12), stepped as the engine does, computed in Python.
+        // V4_6_TURBO_12), stepped as the engine does, computed in Python. The last step stays at
+        // the clamp, sigmoid(-7.5), where Ideogram's own sampler ends.
         let want_1k = [
             0.999877, 0.991061, 0.977539, 0.957474, 0.928622, 0.887957, 0.831539, 0.754565,
-            0.651908, 0.519733, 0.358904, 0.180175, 0.0,
+            0.651908, 0.519733, 0.358904, 0.180175, 0.000553,
         ];
         let want_wide = [
             0.999877, 0.991915, 0.97966, 0.961415, 0.935056, 0.897652, 0.845265, 0.77285, 0.674543,
-            0.544963, 0.382545, 0.195636, 0.0,
+            0.544963, 0.382545, 0.195636, 0.000553,
         ];
         for (size, want) in [
             (Size::new(1024, 1024), &want_1k),
@@ -1480,24 +1497,20 @@ mod tests {
             &rec,
         )
         .unwrap();
-        assert_eq!((p.steps, p.cfg, p.custom_sigmas.len()), (12, 1.0, 13));
-        assert_eq!(p.custom_sigmas, rec.schedule.sigmas(p.working));
+        // The engine computes the schedule: it takes no custom sigmas that end above 0.
+        assert_eq!((p.steps, p.cfg, p.custom_sigmas.len(), p.scheduler.as_deref()), (12, 1.0, 0, Some("logit_normal")));
         assert_eq!((p.working.width % 16, p.working.height % 16), (0, 0));
         let edit = GenerationRequest {
             prompt: "make it red".into(),
             images: vec!["input:a".into()],
             ..Default::default()
         };
-        let refused = plan(
-            &edit,
-            &PlanInputs {
-                image_sizes: vec![Size::new(1024, 768)],
-                ..Default::default()
-            },
-            &rec,
-        )
-        .unwrap_err();
-        assert!(refused.message.contains("new images only"));
+        assert_eq!(p.prompt_style, crate::config::PromptStyle::Ideogram);
+        let inputs = PlanInputs { image_sizes: vec![Size::new(1024, 768)], vram_total_mib: Some(16303), ..Default::default() };
+        let e = plan(&edit, &inputs, &rec).unwrap();
+        assert_eq!((e.mode, e.references.len()), (ResolvedMode::Edit, 1));
+        let none = RecommendedSettings { max_references: 0, ..rec.clone() };
+        assert!(plan(&edit, &inputs, &none).unwrap_err().message.contains("new images only"));
         // Qwen keeps Turbo's schedule.
         assert_eq!(
             RecommendedSettings::default()

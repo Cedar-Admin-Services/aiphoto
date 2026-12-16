@@ -11,6 +11,7 @@ pub mod hdr;
 pub mod heif;
 pub mod convert;
 pub mod hf;
+pub mod ideogram;
 pub mod imaging;
 pub mod installer;
 pub mod lora;

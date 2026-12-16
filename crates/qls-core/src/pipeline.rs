@@ -225,6 +225,17 @@ pub fn written_inpaint_prompt(action: InpaintAction, text: &str, color: &str, gu
     }
 }
 
+/// The box around a mask's painted pixels (the whole image when none are).
+fn mask_bounds(mask: &GrayImage) -> Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, p) in mask.enumerate_pixels() {
+        if p[0] > 127 {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    if x0 == u32::MAX { Rect::new(0, 0, mask.width(), mask.height()) } else { Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1) }
+}
+
 /// `top` drawn over `base` by its alpha (the same size).
 fn draw_over(base: &RgbaImage, top: &RgbaImage) -> RgbaImage {
     let mut out = base.clone();
@@ -242,6 +253,15 @@ fn draw_over(base: &RgbaImage, top: &RgbaImage) -> RgbaImage {
 /// like "extend left" still describe the task.
 pub fn effective_prompt(plan: &Plan, prompt: &str) -> String {
     let p = prompt.trim();
+    if plan.prompt_style == crate::config::PromptStyle::Ideogram {
+        // Ideogram 4.6 edits from instruction captions (ideogram.rs); a painted area gets its
+        // own in the Inpaint branch. New images keep the prompt as written.
+        return match plan.mode {
+            ResolvedMode::Edit | ResolvedMode::MultiReference | ResolvedMode::Compose => crate::ideogram::edit(p, plan.references.len()),
+            ResolvedMode::Outpaint => crate::ideogram::expand(p),
+            _ => p.to_string(),
+        };
+    }
     if wants_transparency(p) && !p.starts_with(RGBA_PREFIX) {
         let body = p.trim_end_matches('.');
         return format!("{RGBA_PREFIX} {body}. {RGBA_SUFFIX}");
@@ -297,7 +317,7 @@ pub fn prepare(plan: &Plan, prompt: &str, seed: i64, images: &[LoadedImage], mas
         ref_image_args: None,
         sample_params: SampleParams {
             sample_method: Some(plan.sampler.clone()),
-            scheduler: None,
+            scheduler: plan.scheduler.clone(),
             sample_steps: plan.steps,
             flow_shift: None,
             custom_sigmas: plan.custom_sigmas.clone(),
@@ -440,6 +460,13 @@ pub fn prepare(plan: &Plan, prompt: &str, seed: i64, images: &[LoadedImage], mas
                 req.ref_image_args = Some("resize_before_vae=false".into());
             }
             req.prompt = match &guide {
+                _ if plan.prompt_style == crate::config::PromptStyle::Ideogram => match &guide {
+                    Some((_, color_name)) => {
+                        let what = if opts.written { prompt.trim().to_string() } else { action.subject(prompt) };
+                        crate::ideogram::inpaint(action, &what, color_name, guide_no, crate::ideogram::position(mask_bounds(&m_content), wc.content))
+                    }
+                    None => crate::ideogram::marks(prompt),
+                },
                 Some((_, color_name)) if opts.written => written_inpaint_prompt(action, prompt, color_name, guide_no),
                 Some((_, color_name)) => inpaint_prompt(action, prompt, color_name, guide_no),
                 None => effective_prompt(plan, prompt),
@@ -1183,6 +1210,43 @@ mod tests {
         assert!(marked > 0, "the guide is last");
         let Some(EnhancerView { kind: EnhancerKind::Area { guide, .. }, .. }) = &j.enhancer else { panic!("no area view") };
         assert_eq!(*guide, 3, "Prompt+'s text names the same guide");
+    }
+
+    #[test]
+    fn ideogram_edits_send_its_instruction_captions() {
+        let rec = RecommendedSettings::ideogram_46();
+        // A painted area: the same images as for Qwen, the prompt a caption naming where it is.
+        let (img, m, _) = inpaint_job("x", InpaintAction::Replace);
+        let mut r = req("a vase of tulips");
+        r.mask = Some("input:m".into());
+        r.inpaint_action = InpaintAction::Replace;
+        let inputs = PlanInputs {
+            image_sizes: vec![img.size()],
+            mask: Some((Size::new(900, 700), imaging::mask_bbox(&m, 127), imaging::mask_coverage(&m, 127))),
+            vram_total_mib: Some(16303),
+            ..Default::default()
+        };
+        let p = plan(&r, &inputs, &rec).unwrap();
+        let j = prepare(&p, &r.prompt, 1, &[img.clone()], Some(&m), &BackendOptions::default()).unwrap();
+        assert_eq!(j.request.ref_images.len(), 2, "region + guide");
+        let v: serde_json::Value = serde_json::from_str(&j.request.prompt).unwrap_or_else(|e| panic!("{e}: {}", j.request.prompt));
+        let desc = v["instruction_caption"]["content_change_instructions"][0]["desc"].as_str().unwrap();
+        assert!(desc.contains("of image 1 that is marked in") && desc.contains("in image 2") && desc.contains("a vase of tulips"), "{desc}");
+        assert!(j.request.mask_image.is_some(), "only the painted area is kept");
+        // A whole-image edit.
+        let mut e = req("make the sky stormy");
+        e.images = vec!["input:a".into()];
+        let p = plan(&e, &PlanInputs { image_sizes: vec![img.size()], vram_total_mib: Some(16303), ..Default::default() }, &rec).unwrap();
+        let j = prepare(&p, &e.prompt, 1, &[img.clone()], None, &BackendOptions::default()).unwrap();
+        assert!(j.request.prompt.starts_with(r#"{"instruction_caption":{"high_level_instruction":"make the sky stormy""#), "{}", j.request.prompt);
+        // New images keep the prompt as written, transparency wording included.
+        let n = req("a fox logo on a transparent background");
+        let p = plan(&n, &PlanInputs { vram_total_mib: Some(16303), ..Default::default() }, &rec).unwrap();
+        let j = prepare(&p, &n.prompt, 1, &[], None, &BackendOptions::default()).unwrap();
+        assert_eq!(j.request.prompt, n.prompt);
+        let v = serde_json::to_value(&j.request).unwrap();
+        assert_eq!(v["sample_params"]["scheduler"], "logit_normal");
+        assert!(v["sample_params"].get("custom_sigmas").is_none());
     }
 
     #[test]

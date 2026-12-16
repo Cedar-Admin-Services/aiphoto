@@ -48,10 +48,21 @@ pub const USER_PROFILE_ID: &str = "qwen-image-2.1-user";
 /// The model a profile's files are (`ModelProfile::model`). Today the only one; future model
 /// definitions (strategy, presets, prompts) will be looked up by this id.
 pub const QWEN_IMAGE_21: &str = "qwen-image-2.1";
-/// Ideogram 4.6 dev (ideogram-ai/Ideogram-4.6-dev), added from Hugging Face (hf.rs): the engine's
-/// Ideogram 4 model (`--diffusion-model`, Qwen3-VL-8B as `--llm`, the FLUX.2 VAE). New images only:
-/// the engine has no input for its reference images.
+/// Ideogram 4.6 dev (ideogram-ai/Ideogram-4.6-dev), added from Hugging Face (hf.rs): Qwen3-VL-8B as
+/// `--llm`, the FLUX.2 VAE. Needs stable-diffusion.cpp with leejet/stable-diffusion.cpp#2565
+/// (2026-12-10), which added its reference images (edits) and its own latent normalization.
 pub const IDEOGRAM_46: &str = "ideogram-4.6";
+
+/// How a model is prompted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptStyle {
+    /// Qwen-Image's instructions, with `<imageN>` references (pipeline.rs).
+    #[default]
+    Qwen,
+    /// Ideogram 4.6's JSON instruction captions for edits (ideogram.rs).
+    Ideogram,
+}
 
 /// Where the text encoder's weights live. Compute always runs on the selected GPU except
 /// for `Cpu`, which also computes on the CPU (slow for image editing, measured ~35×).
@@ -165,6 +176,7 @@ pub enum Schedule {
 #[serde(default)]
 pub struct RecommendedSettings {
     pub schedule: Schedule,
+    pub prompt_style: PromptStyle,
     pub sampler: String,
     /// Pixel area used by Auto resolution at each quality level.
     pub area_fast: u64,
@@ -182,6 +194,7 @@ impl Default for RecommendedSettings {
         // presets differ only in size: ~1 MP, 1.5K and native 2K.
         Self {
             schedule: Schedule::QwenTurbo,
+            prompt_style: PromptStyle::Qwen,
             sampler: "euler".into(),
             area_fast: 1024 * 1024,
             area_balanced: 1536 * 1536,
@@ -195,7 +208,8 @@ impl Default for RecommendedSettings {
 
 impl RecommendedSettings {
     /// Ideogram 4.6 dev: its 12-step preset; sizes in multiples of 16 up to 4096² pixels
-    /// (pipeline_ideogram4_6.py), and no reference images (see [`IDEOGRAM_46`]).
+    /// (pipeline_ideogram4_6.py). References: its budget is 20480 tokens of 32×32 px, 20 images
+    /// of 1 MP; 6 keeps the memory of an edit near Qwen's.
     pub fn ideogram_46() -> Self {
         Self {
             schedule: Schedule::LogitNormal {
@@ -204,9 +218,10 @@ impl RecommendedSettings {
                 std: 2.25,
                 alpha: 0.25,
             },
+            prompt_style: PromptStyle::Ideogram,
             align: 16,
             max_side: 4096,
-            max_references: 0,
+            max_references: 6,
             ..Self::default()
         }
     }
@@ -709,6 +724,12 @@ impl AppConfig {
             p.source = if p.id == OFFICIAL_PROFILE_ID { ProfileSource::Official } else { ProfileSource::User };
             if p.model.trim().is_empty() {
                 p.model = QWEN_IMAGE_21.into();
+            }
+            // Its settings are Kokon's, not the user's: they follow Kokon's updates (edits came
+            // with the engine that runs Ideogram 4.6's references).
+            if p.model == IDEOGRAM_46 {
+                p.recommended_settings = RecommendedSettings::ideogram_46();
+                p.capabilities = ProfileCapabilities { alpha: false, ..Default::default() };
             }
         }
         let mut official = ModelProfile::official(&self.sdcpp_dir, self.preset());
