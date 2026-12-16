@@ -50,6 +50,10 @@ pub struct Meta {
     pub cover: Option<String>,
     #[serde(default)]
     pub count: u32,
+    /// The account whose project it is (`users.rs`); none: made before accounts, admin's. Set
+    /// by the service, never changed by a save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -93,6 +97,8 @@ pub struct Change {
     pub id: String,
     pub rev: u64,
     pub deleted: bool,
+    /// Whose project it is: only that account (and admins) hear of it.
+    pub owner: Option<String>,
 }
 
 pub struct ProjectStore {
@@ -174,6 +180,8 @@ pub fn merge(stored: Option<&Project>, incoming: Project, known: &HashSet<String
         meta.named = Some(true);
     }
     meta.updated_at = meta.updated_at.max(stored.meta.updated_at);
+    // A save never gives the project to someone else.
+    meta.owner = stored.meta.owner.clone();
     let has = |k: &Option<String>| {
         k.as_ref()
             .is_some_and(|k| items.iter().any(|i| &i.key == k))
@@ -278,19 +286,21 @@ impl ProjectStore {
             id: id.to_string(),
             rev: merged.rev,
             deleted: false,
+            owner: merged.meta.owner.clone(),
         };
         Ok((merged, change))
     }
 
     pub fn delete(&self, id: &str, now_ms: f64) -> AppResult<Change> {
         let mut f = self.data.lock().unwrap();
-        f.projects.remove(id);
+        let owner = f.projects.remove(id).and_then(|p| p.meta.owner);
         f.deleted.insert(id.to_string(), now_ms);
         self.save(&f)?;
         Ok(Change {
             id: id.to_string(),
             rev: 0,
             deleted: true,
+            owner,
         })
     }
 
@@ -315,6 +325,7 @@ impl ProjectStore {
                 id: id.clone(),
                 rev: merged.rev,
                 deleted: false,
+                owner: merged.meta.owner.clone(),
             });
             f.projects.insert(id, merged);
         }
@@ -367,6 +378,7 @@ impl ProjectStore {
                 id: p.meta.id.clone(),
                 rev: p.rev,
                 deleted: false,
+                owner: p.meta.owner.clone(),
             });
         }
         if !changes.is_empty() {
@@ -411,6 +423,7 @@ mod tests {
                 updated_at: 1.0,
                 cover: None,
                 count: 0,
+                owner: None,
             },
             selected: items.last().map(|i| i.key.clone()),
             items,
@@ -452,7 +465,8 @@ mod tests {
             Change {
                 id: "p".into(),
                 rev: 1,
-                deleted: false
+                deleted: false,
+                owner: None,
             }
         );
         assert_eq!(p.meta.cover.as_deref(), Some("gen:ga"));
@@ -629,5 +643,19 @@ mod tests {
         let back = serde_json::to_value(&v).unwrap();
         assert_eq!(back["items"][0]["genId"], "g1");
         assert_eq!(back["meta"]["updatedAt"], 1700000000000.0);
+    }
+
+    #[test]
+    fn a_save_never_changes_whose_project_it_is() {
+        let s = ProjectStore::in_memory();
+        let mut p = project("p", vec![img("a")]);
+        p.meta.owner = Some("u_ana".into());
+        s.import(vec![p]).unwrap();
+        let mut theirs = project("p", vec![img("a"), img("b")]);
+        theirs.meta.owner = Some("u_bob".into());
+        let (saved, change) = s.put("p", theirs, &known(&[])).unwrap();
+        assert_eq!(saved.meta.owner.as_deref(), Some("u_ana"));
+        assert_eq!(change.owner.as_deref(), Some("u_ana"));
+        assert_eq!(s.delete("p", 2.0).unwrap().owner.as_deref(), Some("u_ana"));
     }
 }

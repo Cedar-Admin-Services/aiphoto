@@ -36,12 +36,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 
-use crate::remote::{self as web, Caller};
+use crate::remote::{self as web, Caller, SessionId, Who};
+use qls_core::users::{ADMIN_ID, UserView};
 use crate::{AppState, Lease};
 
 type St = State<Arc<AppState>>;
 
-struct ApiError(AppError);
+pub(crate) struct ApiError(pub AppError);
 
 impl From<AppError> for ApiError {
     fn from(e: AppError) -> Self {
@@ -138,6 +139,9 @@ pub fn router(state: Arc<AppState>, lan: bool) -> Router {
         .route("/shutdown", post(shutdown))
         .route("/remote", get(remote_status).post(remote_set))
         .route("/remote/password", post(remote_password).delete(remote_password_clear))
+        .route("/users", get(web::users_list).post(web::users_create))
+        .route("/users/{id}", axum::routing::patch(web::users_patch).delete(web::users_delete))
+        .route("/account/password", post(web::account_password))
         .layer(middleware::from_fn_with_state(ctx.clone(), auth))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024));
     let uploads = Router::new()
@@ -219,23 +223,45 @@ async fn auth(State(c): State<AuthCtx>, mut req: Request, next: Next) -> Respons
             return ApiError(AppError::new(ErrorCode::Unauthorized, "Missing or invalid API token (see service.json).")).into_response();
         }
         req.extensions_mut().insert(Caller::Local);
+        req.extensions_mut().insert(Who(UserView::admin()));
         // No `touch()` here: heartbeats and status polls are not work, and counting them kept
         // the model loaded for as long as an MCP client stayed connected.
         return next.run(req).await;
     }
-    if web::browser_session(s, req.headers()) {
+    if let Some((user, session)) = web::browser_user(s, req.headers()) {
         let path = req.uri().path();
         let path = path.strip_prefix("/api/v1").unwrap_or(path);
         if !qls_core::remote::browser_allowed(req.method().as_str(), path) {
             return ApiError(AppError::new(ErrorCode::Forbidden, "This is not available from a browser.")).into_response();
         }
+        if !user.is_admin() && qls_core::remote::admin_only(req.method().as_str(), path) {
+            return ApiError(AppError::new(ErrorCode::Forbidden, "Only an admin can change this.")).into_response();
+        }
         if !matches!(*req.method(), Method::GET | Method::HEAD) && !web::has_csrf_header(req.headers()) {
             return ApiError(AppError::new(ErrorCode::Forbidden, "Requests from other sites are not allowed.")).into_response();
         }
         req.extensions_mut().insert(Caller::Browser);
+        req.extensions_mut().insert(Who(user));
+        req.extensions_mut().insert(SessionId(session));
         return next.run(req).await;
     }
     ApiError(AppError::new(ErrorCode::LoginRequired, "Sign in with the password (scripts on this computer: the API token in service.json).")).into_response()
+}
+
+/// The owner recorded for what account `me` makes: none for admin (as before accounts).
+fn owner_of(me: &UserView) -> Option<String> {
+    (me.id != ADMIN_ID).then(|| me.id.clone())
+}
+
+/// Gallery result `id`, if account `me` may see it (else "not found", as if it were not there).
+fn visible_gen(s: &AppState, id: &str, me: &UserView) -> Result<GenerationRecord, AppError> {
+    let r = s.engine.gen_store(id).get_generation(id)?;
+    if r.visible_to(me) { Ok(r) } else { Err(AppError::new(ErrorCode::NotFound, "That image is no longer in the gallery.")) }
+}
+
+/// Project `id`, if account `me` may see it.
+fn visible_project(s: &AppState, id: &str, me: &UserView) -> Result<Project, AppError> {
+    s.engine.projects.get(id).filter(|p| me.can_see(p.meta.owner.as_deref())).ok_or_else(|| AppError::new(ErrorCode::NotFound, "No such project."))
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -250,7 +276,7 @@ async fn ping() -> Json<Value> {
 // Status, setup, config, backend
 // ---------------------------------------------------------------------------------------
 
-async fn status(State(s): St) -> Json<Value> {
+async fn status(State(s): St, Extension(Who(me)): Extension<Who>) -> Json<Value> {
     let e = s.engine.clone();
     let gpu = tokio::task::spawn_blocking(move || e.gpu()).await.ok().flatten();
     let srv = s.engine.server.status();
@@ -275,8 +301,8 @@ async fn status(State(s): St) -> Json<Value> {
         "engine": { "release": catalog::engine_tag(), "update_needed": engine_update },
         "profile": { "id": cfg.profile().id, "display_name": cfg.profile().display_name, "source": cfg.profile().source },
         "gpu": gpu,
-        "active_job": s.engine.active_job(),
-        "queue": { "queued": queued, "jobs": jobs.iter().filter(|j| !j.status.is_terminal()).collect::<Vec<_>>() },
+        "active_job": s.engine.active_job().map(|j| j.for_user(&me)),
+        "queue": { "queued": queued, "jobs": jobs.iter().filter(|j| !j.status.is_terminal()).map(|j| j.for_user(&me)).collect::<Vec<_>>() },
         "setup_complete": cfg.setup_complete,
         // Kokon's Mac engine: installed (inside the app or by hand) and switched on.
         "mac_engine": { "available": cfg.gpu_backend == GpuBackend::Metal && cfg.mac_engine_exe().is_file(), "on": cfg.uses_mac_engine() },
@@ -526,7 +552,8 @@ struct MatteBody {
 }
 
 /// The matte of an image (grey PNG at its size) for a fast sticker.
-async fn matte_image(State(s): St, Json(b): Json<MatteBody>) -> ApiResult<Response> {
+async fn matte_image(State(s): St, Extension(Who(me)): Extension<Who>, Json(b): Json<MatteBody>) -> ApiResult<Response> {
+    s.engine.check_source(&b.image, &me)?;
     let engine = s.engine.clone();
     let image = b.image.clone();
     // Every run has an id: when the app drops the request (Stop, the lab closed), the guard below
@@ -808,26 +835,37 @@ fn workspace_path(w: Option<&str>) -> Result<Option<PathBuf>, AppError> {
     }
 }
 
-async fn create_job(State(s): St, Extension(caller): Extension<Caller>, Json(mut b): Json<JobBody>) -> ApiResult<(StatusCode, Json<JobView>)> {
+async fn create_job(State(s): St, Extension(caller): Extension<Caller>, Extension(Who(me)): Extension<Who>, Json(mut b): Json<JobBody>) -> ApiResult<(StatusCode, Json<JobView>)> {
     if caller == Caller::Browser {
         qls_core::remote::stored_sources_only(&b.request, b.workspace.as_deref())?;
         // Browser jobs outlive the desktop window (`client_left` cancels "ui" jobs).
         b.request.client = Some("web".into());
     }
+    let engine = s.engine.clone();
+    let (req, who) = (b.request.clone(), me.clone());
+    tokio::task::spawn_blocking(move || engine.check_request_sources(&req, &who)).await.map_err(AppError::internal)??;
+    b.request.owner = owner_of(&me);
     let ws = workspace_path(b.workspace.as_deref())?;
     let j = s.engine.submit(b.request, ws)?;
     Ok((StatusCode::ACCEPTED, Json(j)))
 }
 
-async fn list_jobs(State(s): St) -> Json<Vec<JobView>> {
-    Json(s.engine.jobs())
+/// Every job: another account's without its content (`JobView::redacted`), so everyone sees
+/// how long the queue is.
+async fn list_jobs(State(s): St, Extension(Who(me)): Extension<Who>) -> Json<Vec<JobView>> {
+    Json(s.engine.jobs().iter().map(|j| j.for_user(&me)).collect())
 }
 
-async fn get_job(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<JobView>> {
-    Ok(Json(s.engine.job(&id).ok_or_else(|| AppError::new(ErrorCode::NotFound, "Unknown job."))?))
+async fn get_job(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Json<JobView>> {
+    Ok(Json(s.engine.job(&id).ok_or_else(|| AppError::new(ErrorCode::NotFound, "Unknown job."))?.for_user(&me)))
 }
 
-async fn cancel_job(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<JobView>> {
+/// Only the job's account, or an admin, can cancel it.
+async fn cancel_job(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Json<JobView>> {
+    let j = s.engine.job(&id).ok_or_else(|| AppError::new(ErrorCode::NotFound, "Unknown job."))?;
+    if !me.can_see(j.owner.as_deref()) {
+        return Err(AppError::new(ErrorCode::Forbidden, "Only its owner or an admin can cancel this job.").into());
+    }
     Ok(Json(s.engine.cancel(&id)?))
 }
 
@@ -849,8 +887,8 @@ async fn wait_for(s: &AppState, id: &str, timeout: Duration) -> Result<JobView, 
 }
 
 /// Long-poll until the job finishes or `timeout` seconds pass (default 60, max 600).
-async fn wait_job(State(s): St, AxPath(id): AxPath<String>, Query(q): Query<WaitQ>) -> ApiResult<Json<JobView>> {
-    Ok(Json(wait_for(&s, &id, Duration::from_secs(q.timeout.unwrap_or(60).min(600))).await?))
+async fn wait_job(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>, Query(q): Query<WaitQ>) -> ApiResult<Json<JobView>> {
+    Ok(Json(wait_for(&s, &id, Duration::from_secs(q.timeout.unwrap_or(60).min(600))).await?.for_user(&me)))
 }
 
 /// Stable convenience endpoints. Body is a simplified request; `?wait=false` returns the
@@ -951,20 +989,21 @@ struct PlanBody {
 }
 
 /// Dry run: resolved mode, working/output size and notes for the current inputs.
-async fn plan(State(s): St, Extension(caller): Extension<Caller>, Json(b): Json<PlanBody>) -> ApiResult<Json<Value>> {
+async fn plan(State(s): St, Extension(caller): Extension<Caller>, Extension(Who(me)): Extension<Who>, Json(b): Json<PlanBody>) -> ApiResult<Json<Value>> {
     if caller == Caller::Browser {
         qls_core::remote::stored_sources_only(&b.request, b.workspace.as_deref())?;
     }
     let engine = s.engine.clone();
     let ws = workspace_path(b.workspace.as_deref())?;
     let v = tokio::task::spawn_blocking(move || -> Result<Value, AppError> {
+        engine.check_request_sources(&b.request, &me)?;
         let mut sizes = Vec::new();
         for src in &b.request.images {
             sizes.push(source_size(&engine, src, ws.as_deref())?);
         }
         let mask = match &b.request.mask {
             Some(m) => {
-                let (img, _) = engine.resolve_source(m, ws.as_deref(), b.request.private)?;
+                let (img, _) = engine.resolve_source(m, ws.as_deref(), b.request.private, owner_of(&me).as_deref())?;
                 let mm = imaging::mask_from_image(&img);
                 Some((Size::new(mm.width(), mm.height()), imaging::mask_bbox(&mm, 16), imaging::mask_coverage(&mm, 16)))
             }
@@ -988,7 +1027,7 @@ fn source_size(engine: &qls_core::engine::Engine, src: &str, ws: Option<&Path>) 
         return Ok(Size::new(r.width, r.height));
     }
     // Only sizes are needed: a file path is read into the private store, which is temporary.
-    let (img, _) = engine.resolve_source(src, ws, true)?;
+    let (img, _) = engine.resolve_source(src, ws, true, None)?;
     Ok(img.size())
 }
 
@@ -996,20 +1035,35 @@ fn source_size(engine: &qls_core::engine::Engine, src: &str, ws: Option<&Path>) 
 // Events (SSE)
 // ---------------------------------------------------------------------------------------
 
-async fn events(State(s): St, Extension(caller): Extension<Caller>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+async fn events(State(s): St, Extension(caller): Extension<Caller>, Extension(Who(me)): Extension<Who>, session: Option<Extension<SessionId>>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = s.engine.events.subscribe();
-    let stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|r| r.ok()).map(|ev| Ok(SseEvent::default().json_data(ev).unwrap_or_default()));
+    // Each account hears its own work, and others' jobs without their content.
+    let stream = tokio_stream::wrappers::BroadcastStream::new(rx)
+        .filter_map(move |r| r.ok().and_then(|ev| ev.for_user(&me)))
+        .map(|ev| Ok(SseEvent::default().json_data(ev).unwrap_or_default()));
     // Streams end when the service shuts down (an open browser tab would otherwise hold the
     // graceful shutdown, and with it an app update), and a browser's with its session (new
     // password, access turned off).
     let mut epoch = s.remote.epoch.subscribe();
     let st = s.clone();
     let ended = async move {
+        // Sessions end for one account (a new password, removed) or all: a browser's stream
+        // ends with its own; a changed role reloads the page too.
         let session_ended = async {
-            if caller == Caller::Browser {
-                let _ = epoch.changed().await;
-            } else {
-                std::future::pending::<()>().await;
+            match (caller, session) {
+                (Caller::Browser, Some(Extension(SessionId(id)))) => {
+                    let role = st.remote.sessions.user_of(&id, std::time::SystemTime::now()).and_then(|u| st.remote.users.get(&u)).map(|u| u.role);
+                    while epoch.changed().await.is_ok() {
+                        let now = st.remote.sessions.user_of(&id, std::time::SystemTime::now()).and_then(|u| st.remote.users.get(&u)).map(|u| u.role);
+                        if now.is_none() || now != role {
+                            break;
+                        }
+                    }
+                }
+                (Caller::Browser, None) => {
+                    let _ = epoch.changed().await;
+                }
+                _ => std::future::pending::<()>().await,
             }
         };
         tokio::select! {
@@ -1038,13 +1092,14 @@ async fn check_provenance(State(s): St, body: Bytes) -> ApiResult<Json<Value>> {
     Ok(Json(report))
 }
 
-async fn upload_input(State(s): St, Query(q): Query<PrivateQ>, headers: HeaderMap, body: Bytes) -> ApiResult<Json<Value>> {
+async fn upload_input(State(s): St, Extension(Who(me)): Extension<Who>, Query(q): Query<PrivateQ>, headers: HeaderMap, body: Bytes) -> ApiResult<Json<Value>> {
     if body.is_empty() {
         return Err(AppError::invalid("The upload was empty.").into());
     }
     let name = headers.get("x-filename").and_then(|v| v.to_str().ok()).map(|n| percent_decode(n).chars().take(200).collect::<String>());
     let store = if q.private { s.engine.private_store.clone() } else { s.engine.store.clone() };
-    let rec = tokio::task::spawn_blocking(move || store.put_input(&body, name.as_deref(), None)).await.map_err(AppError::internal)??;
+    let owner = owner_of(&me);
+    let rec = tokio::task::spawn_blocking(move || store.put_input_for(&body, name.as_deref(), None, owner.as_deref())).await.map_err(AppError::internal)??;
     Ok(Json(serde_json::to_value(rec).unwrap()))
 }
 
@@ -1066,13 +1121,19 @@ async fn import_input(State(s): St, Query(q): Query<PrivateQ>, Json(b): Json<Pat
     Ok(Json(serde_json::to_value(rec).unwrap()))
 }
 
-async fn get_input(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
-    Ok(Json(serde_json::to_value(s.engine.input_store(&id).get_input(&id)?).unwrap()))
+/// Input `id`, if account `me` uploaded or used it (or is an admin).
+fn visible_input(s: &AppState, id: &str, me: &UserView) -> Result<qls_core::store::InputRecord, AppError> {
+    s.engine.check_source(&format!("input:{id}"), me)?;
+    s.engine.input_store(id).get_input(id)
 }
 
-/// Ends private mode: deletes every private input and result.
-async fn private_clear(State(s): St) -> ApiResult<Json<Value>> {
-    let n = s.engine.clear_private()?;
+async fn get_input(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(visible_input(&s, &id, &me)?).unwrap()))
+}
+
+/// Ends private mode for the caller's account: deletes its private inputs and results.
+async fn private_clear(State(s): St, Extension(Who(me)): Extension<Who>) -> ApiResult<Json<Value>> {
+    let n = s.engine.clear_private_of(&me.id)?;
     Ok(Json(json!({ "cleared": n })))
 }
 
@@ -1157,7 +1218,8 @@ fn default_preview_side() -> u32 {
 }
 
 /// The LUT on an image, reduced, for the live preview.
-async fn luts_preview(State(s): St, AxPath(name): AxPath<String>, Query(q): Query<LutPreviewQ>) -> ApiResult<Response> {
+async fn luts_preview(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(name): AxPath<String>, Query(q): Query<LutPreviewQ>) -> ApiResult<Response> {
+    s.engine.check_source(&q.source, &me)?;
     let engine = s.engine.clone();
     let (bytes, ct) = tokio::task::spawn_blocking(move || engine.lut_preview(&q.source, &name, q.max)).await.map_err(AppError::internal)??;
     Ok(Response::builder().header(header::CONTENT_TYPE, ct).header(header::CACHE_CONTROL, "no-store").body(Body::from(bytes)).unwrap())
@@ -1180,24 +1242,26 @@ fn default_intensity() -> f32 {
 }
 
 /// Saves the image with the LUT applied as a new version (the source is kept).
-async fn luts_apply(State(s): St, AxPath(name): AxPath<String>, Json(b): Json<LutApplyBody>) -> ApiResult<Json<Value>> {
+async fn luts_apply(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(name): AxPath<String>, Json(b): Json<LutApplyBody>) -> ApiResult<Json<Value>> {
+    s.engine.check_source(&b.source, &me)?;
     let engine = s.engine.clone();
-    let rec = tokio::task::spawn_blocking(move || engine.apply_lut(&b.source, &name, b.intensity, b.private, b.project.as_deref())).await.map_err(AppError::internal)??;
+    let owner = owner_of(&me);
+    let rec = tokio::task::spawn_blocking(move || engine.apply_lut(&b.source, &name, b.intensity, b.private, b.project.as_deref(), owner.as_deref())).await.map_err(AppError::internal)??;
     Ok(Json(serde_json::to_value(rec).unwrap()))
 }
 
-async fn input_image(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Response> {
+async fn input_image(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     let store = s.engine.input_store(&id);
-    let r = store.get_input(&id)?;
+    let r = visible_input(&s, &id, &me)?;
     if r.format == "heic" {
         return serve_file(&store.input_display_path(&id), Some("image/jpeg")).await;
     }
     serve_file(Path::new(&r.path), None).await
 }
 
-async fn input_thumb(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Response> {
+async fn input_thumb(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     let store = s.engine.input_store(&id);
-    store.get_input(&id)?;
+    visible_input(&s, &id, &me)?;
     serve_file(&store.input_thumb_path(&id), Some("image/jpeg")).await
 }
 
@@ -1207,9 +1271,9 @@ async fn serve_preview(src: PathBuf, stem: PathBuf) -> ApiResult<Response> {
     serve_file(&p, Some(ct)).await
 }
 
-async fn input_preview(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Response> {
+async fn input_preview(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     let store = s.engine.input_store(&id);
-    let r = store.get_input(&id)?;
+    let r = visible_input(&s, &id, &me)?;
     // From the JPEG kept for display, as `input_image` serves it.
     let src = if r.format == "heic" { store.input_display_path(&id) } else { PathBuf::from(&r.path) };
     serve_preview(src, store.input_preview_path(&id)).await
@@ -1219,13 +1283,16 @@ async fn input_preview(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Re
 // Gallery
 // ---------------------------------------------------------------------------------------
 
-async fn gallery_list(State(s): St, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+/// The caller's results; an admin's are everyone's, or one account's with `?owner=<id>`.
+async fn gallery_list(State(s): St, Extension(Who(me)): Extension<Who>, Query(mut q): Query<ListQuery>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> ApiResult<Json<Value>> {
+    let asked = raw.as_deref().unwrap_or("").split('&').find_map(|kv| kv.strip_prefix("owner=")).map(|o| percent_decode(o)).filter(|o| !o.is_empty() && o != "all");
+    q.owner = if me.is_admin() { asked } else { Some(me.id.clone()) };
     let (items, total) = s.engine.store.list_generations(&q)?;
     Ok(Json(json!({ "items": items, "total": total })))
 }
 
-async fn gallery_get(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<GenerationRecord>> {
-    Ok(Json(s.engine.gen_store(&id).get_generation(&id)?))
+async fn gallery_get(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Json<GenerationRecord>> {
+    Ok(Json(visible_gen(&s, &id, &me)?))
 }
 
 #[derive(Deserialize)]
@@ -1236,15 +1303,21 @@ struct PatchBody {
     hidden: Option<bool>,
 }
 
-async fn gallery_patch(State(s): St, AxPath(id): AxPath<String>, Json(b): Json<PatchBody>) -> ApiResult<Json<GenerationRecord>> {
+async fn gallery_patch(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>, Json(b): Json<PatchBody>) -> ApiResult<Json<GenerationRecord>> {
+    let rec = visible_gen(&s, &id, &me)?;
+    // The examples are everyone's: a favourite or hidden flag on one would change it for all.
+    if rec.is_example() && !me.is_admin() {
+        return Err(AppError::new(ErrorCode::Forbidden, "Only an admin can change an example.").into());
+    }
+    let owner = rec.owner;
     let store = s.engine.gen_store(&id);
     if let Some(f) = b.favorite {
         store.set_favorite(&id, f)?;
-        let _ = s.engine.events.send(qls_core::engine::Event::Gallery { id: id.clone(), change: "updated" });
+        let _ = s.engine.events.send(qls_core::engine::Event::Gallery { id: id.clone(), change: "updated", owner: owner.clone() });
     }
     if let Some(h) = b.hidden {
         store.set_hidden(&id, h)?;
-        let _ = s.engine.events.send(qls_core::engine::Event::Gallery { id: id.clone(), change: "updated" });
+        let _ = s.engine.events.send(qls_core::engine::Event::Gallery { id: id.clone(), change: "updated", owner: owner.clone() });
     }
     Ok(Json(store.get_generation(&id)?))
 }
@@ -1264,44 +1337,54 @@ struct LayersBody {
 }
 
 /// The layers lab's image, saved to the gallery (its steps are hidden there).
-async fn gallery_save_layers(State(s): St, Json(b): Json<LayersBody>) -> ApiResult<Json<GenerationRecord>> {
+async fn gallery_save_layers(State(s): St, Extension(Who(me)): Extension<Who>, Json(b): Json<LayersBody>) -> ApiResult<Json<GenerationRecord>> {
+    s.engine.check_source(&b.image, &me)?;
+    if let Some(f) = &b.from {
+        s.engine.check_source(f, &me)?;
+    }
     let engine = s.engine.clone();
-    let rec = tokio::task::spawn_blocking(move || engine.save_layers(&b.image, b.from.as_deref(), b.private, b.project.as_deref())).await.map_err(AppError::internal)??;
+    let owner = owner_of(&me);
+    let rec = tokio::task::spawn_blocking(move || engine.save_layers(&b.image, b.from.as_deref(), b.private, b.project.as_deref(), owner.as_deref())).await.map_err(AppError::internal)??;
     Ok(Json(rec))
 }
 
-async fn gallery_delete(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+async fn gallery_delete(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    let rec = visible_gen(&s, &id, &me)?;
+    // The examples are everyone's: only an admin removes one.
+    if rec.is_example() && !me.is_admin() {
+        return Err(AppError::new(ErrorCode::Forbidden, "Only an admin can remove an example.").into());
+    }
     let out = s.engine.output_root(&id);
     s.engine.gen_store(&id).delete_generation(&id, &out)?;
-    let _ = s.engine.events.send(qls_core::engine::Event::Gallery { id: id.clone(), change: "deleted" });
+    let _ = s.engine.events.send(qls_core::engine::Event::Gallery { id: id.clone(), change: "deleted", owner: rec.owner });
     Ok(Json(json!({ "deleted": id })))
 }
 
-async fn gallery_image(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Response> {
-    let r = s.engine.gen_store(&id).get_generation(&id)?;
+async fn gallery_image(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
+    let r = visible_gen(&s, &id, &me)?;
     serve_file(Path::new(&r.file_path), None).await
 }
 
 /// The result before the upscaler enlarged it, when it was kept.
-async fn gallery_original(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Response> {
-    let r = s.engine.gen_store(&id).get_generation(&id)?;
+async fn gallery_original(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
+    let r = visible_gen(&s, &id, &me)?;
     let p = r.pipeline.and_then(|p| p.original_path).ok_or_else(|| AppError::new(ErrorCode::NotFound, "This image has no pre-upscale original."))?;
     serve_file(Path::new(&p), Some("image/png")).await
 }
 
-async fn gallery_thumb(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Response> {
+async fn gallery_thumb(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     let store = s.engine.gen_store(&id);
+    let r = visible_gen(&s, &id, &me)?;
     let p = store.thumb_path(&id);
     if !p.is_file() {
-        let r = store.get_generation(&id)?;
         return serve_file(Path::new(&r.file_path), None).await;
     }
     serve_file(&p, Some("image/jpeg")).await
 }
 
-async fn gallery_preview(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Response> {
+async fn gallery_preview(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     let store = s.engine.gen_store(&id);
-    let r = store.get_generation(&id)?;
+    let r = visible_gen(&s, &id, &me)?;
     serve_preview(PathBuf::from(&r.file_path), store.preview_path(&id)).await
 }
 
@@ -1317,8 +1400,8 @@ struct ExportBody {
 
 /// "Save as" from the desktop app (path chosen in the native dialog, which already
 /// confirmed any overwrite). Format follows the extension.
-async fn gallery_export(State(s): St, AxPath(id): AxPath<String>, Json(b): Json<ExportBody>) -> ApiResult<Json<Value>> {
-    let rec = s.engine.gen_store(&id).get_generation(&id)?;
+async fn gallery_export(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>, Json(b): Json<ExportBody>) -> ApiResult<Json<Value>> {
+    let rec = visible_gen(&s, &id, &me)?;
     let saved = tokio::task::spawn_blocking(move || -> Result<PathBuf, AppError> {
         let mut target = paths::normalize(&b.path, None)?;
         let ext = target.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
@@ -1353,17 +1436,22 @@ async fn gallery_export(State(s): St, AxPath(id): AxPath<String>, Json(b): Json<
 }
 
 /// Adds the bundled example projects (first launch, or Settings) and lists them.
-async fn projects_list(State(s): St) -> Json<Value> {
-    Json(json!({ "projects": s.engine.projects.list() }))
+/// The projects account `me` sees: its own; an admin's, everyone's.
+fn projects_of(s: &AppState, me: &UserView) -> Vec<Project> {
+    s.engine.projects.list().into_iter().filter(|p| me.can_see(p.meta.owner.as_deref())).collect()
 }
 
-async fn projects_get(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
-    let p = s.engine.projects.get(&id).ok_or_else(|| AppError::new(ErrorCode::NotFound, "No such project."))?;
-    Ok(Json(serde_json::to_value(p).unwrap()))
+async fn projects_list(State(s): St, Extension(Who(me)): Extension<Who>) -> Json<Value> {
+    Json(json!({ "projects": projects_of(&s, &me) }))
+}
+
+async fn projects_get(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(serde_json::to_value(visible_project(&s, &id, &me)?).unwrap()))
 }
 
 /// Every version's record in one answer (a browser opening the project).
-async fn projects_records(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+async fn projects_records(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    visible_project(&s, &id, &me)?;
     let engine = s.engine.clone();
     let r = tokio::task::spawn_blocking(move || engine.project_records(&id)).await.map_err(AppError::internal)?;
     let r = r.ok_or_else(|| AppError::new(ErrorCode::NotFound, "No such project."))?;
@@ -1379,14 +1467,20 @@ struct ProjectPut {
 }
 
 /// Saves a device's copy of a project; answers with the merged one.
-async fn projects_put(State(s): St, AxPath(id): AxPath<String>, Json(b): Json<ProjectPut>) -> ApiResult<Json<Value>> {
+/// A new project is the caller's; an existing one stays its owner's (only they or an admin save it).
+async fn projects_put(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>, Json(mut b): Json<ProjectPut>) -> ApiResult<Json<Value>> {
+    if s.engine.projects.get(&id).is_some() {
+        visible_project(&s, &id, &me)?;
+    }
+    b.project.meta.owner = owner_of(&me);
     let engine = s.engine.clone();
     let (p, change) = tokio::task::spawn_blocking(move || engine.projects.put(&id, b.project, &b.known)).await.map_err(AppError::internal)??;
     s.engine.emit_projects(vec![change]);
     Ok(Json(serde_json::to_value(p).unwrap()))
 }
 
-async fn projects_delete(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+async fn projects_delete(State(s): St, Extension(Who(me)): Extension<Who>, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
+    visible_project(&s, &id, &me)?;
     let engine = s.engine.clone();
     let key = id.clone();
     let change = tokio::task::spawn_blocking(move || engine.projects.delete(&key, qls_core::engine::now_ms())).await.map_err(AppError::internal)??;
@@ -1400,17 +1494,28 @@ struct ProjectImport {
 }
 
 /// A device's project list from before 0.11 (its browser storage), merged in once.
-async fn projects_import(State(s): St, Json(b): Json<ProjectImport>) -> ApiResult<Json<Value>> {
+async fn projects_import(State(s): St, Extension(Who(me)): Extension<Who>, Json(b): Json<ProjectImport>) -> ApiResult<Json<Value>> {
+    // New projects are the caller's; another account's project of the same id is left alone.
+    let list: Vec<Project> = b
+        .projects
+        .into_iter()
+        .filter(|p| s.engine.projects.get(&p.meta.id).is_none_or(|stored| me.can_see(stored.meta.owner.as_deref())))
+        .map(|mut p| {
+            p.meta.owner = owner_of(&me);
+            p
+        })
+        .collect();
     let engine = s.engine.clone();
-    let changes = tokio::task::spawn_blocking(move || engine.projects.import(b.projects)).await.map_err(AppError::internal)??;
+    let changes = tokio::task::spawn_blocking(move || engine.projects.import(list)).await.map_err(AppError::internal)??;
     let n = changes.len();
     s.engine.emit_projects(changes);
-    Ok(Json(json!({ "changed": n, "projects": s.engine.projects.list() })))
+    Ok(Json(json!({ "changed": n, "projects": projects_of(&s, &me) })))
 }
 
-async fn install_examples(State(s): St) -> ApiResult<Json<Value>> {
+async fn install_examples(State(s): St, Extension(Who(me)): Extension<Who>) -> ApiResult<Json<Value>> {
     let engine = s.engine.clone();
-    let projects = tokio::task::spawn_blocking(move || engine.install_examples()).await.map_err(AppError::internal)??;
+    let owner = owner_of(&me);
+    let projects = tokio::task::spawn_blocking(move || engine.install_examples(owner.as_deref())).await.map_err(AppError::internal)??;
     Ok(Json(json!({ "projects": projects })))
 }
 

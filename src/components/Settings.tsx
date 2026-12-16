@@ -1,7 +1,8 @@
-import { Activity, Copy, Cpu, Download, FolderOpen, HardDrive, Heart, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, X } from "lucide-react";
+import { Activity, Copy, Cpu, Download, FolderOpen, HardDrive, Heart, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, UserRound, Users as UsersIcon, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { api } from "../lib/api";
+import { api, isAdmin } from "../lib/api";
+import { AccountSettings, UsersSettings } from "./Users";
 import { AiMarkingCard } from "./AiCheck";
 import { native } from "../lib/native";
 import { inBrowser } from "../lib/platform";
@@ -66,8 +67,8 @@ function GitHubMark() {
   );
 }
 
-type Tab = "general" | "models" | "lora" | "performance" | "devices" | "diagnostics";
-const TABS: Tab[] = ["general", "models", "lora", "performance", "devices", "diagnostics"];
+type Tab = "general" | "models" | "lora" | "performance" | "devices" | "users" | "account" | "diagnostics";
+const TABS: Tab[] = ["general", "models", "lora", "performance", "devices", "users", "account", "diagnostics"];
 
 /** Browser: what the computer running Kokon has set (only its desktop app changes folders and files). */
 function PathField(props: { label: string; value: string; onChange: (v: string) => void; folder?: boolean; extensions?: string[]; open?: boolean }) {
@@ -266,8 +267,11 @@ function Diagnostics() {
 
 export function Settings() {
   // Opened on a tab by `openSettings` (e.g. the LoRA badge), else General.
+  // Only admins change settings: a user's Settings are their account and this browser's own choices.
+  const admin = isAdmin();
   const [tab, setTab] = useState<Tab>(() => {
     const initial = getState().settingsTab as Tab | null;
+    if (!admin) return initial === "general" ? "general" : "account";
     return initial && TABS.includes(initial) ? initial : "general";
   });
   useEffect(() => setState({ settingsTab: null }), []);
@@ -401,15 +405,21 @@ export function Settings() {
     }
   };
 
-  const nav: [Tab, string, React.ReactNode][] = [
-    ["general", t("settings.tabGeneral"), <Settings2 size={16} key="g" />],
-    ["models", t("settings.tabModels"), <HardDrive size={16} key="m" />],
-    ["lora", t("settings.tabLora"), <Layers size={16} key="l" />],
-    ["performance", t("settings.tabPerformance"), <Cpu size={16} key="p" />],
-    // Only the computer running Kokon decides who else can use it.
-    ...(inBrowser ? [] : ([["devices", t("settings.tabDevices"), <MonitorSmartphone size={16} key="o" />]] as [Tab, string, React.ReactNode][])),
-    ["diagnostics", t("settings.tabDiagnostics"), <Activity size={16} key="d" />],
-  ];
+  type NavItem = [Tab, string, React.ReactNode];
+  const account: NavItem[] = inBrowser ? [["account", t("users.tabAccount"), <UserRound size={16} key="a" />]] : [];
+  const nav: NavItem[] = admin
+    ? [
+        ["general", t("settings.tabGeneral"), <Settings2 size={16} key="g" />],
+        ["models", t("settings.tabModels"), <HardDrive size={16} key="m" />],
+        ["lora", t("settings.tabLora"), <Layers size={16} key="l" />],
+        ["performance", t("settings.tabPerformance"), <Cpu size={16} key="p" />],
+        // Only the computer running Kokon decides who else can use it.
+        ...(inBrowser ? [] : ([["devices", t("settings.tabDevices"), <MonitorSmartphone size={16} key="o" />]] as NavItem[])),
+        ["users", t("users.tab"), <UsersIcon size={16} key="u" />],
+        ...account,
+        ["diagnostics", t("settings.tabDiagnostics"), <Activity size={16} key="d" />],
+      ]
+    : [...account, ["general", t("settings.tabGeneral"), <Settings2 size={16} key="g" />]];
 
   return (
     <div className="modal-scrim" onMouseDown={(e) => e.target === e.currentTarget && close()}>
@@ -421,7 +431,7 @@ export function Settings() {
             </button>
           ))}
           <span style={{ flex: 1 }} />
-          {tab !== "diagnostics" && tab !== "lora" && tab !== "devices" && (
+          {admin && (tab === "general" || tab === "models" || tab === "performance") && (
             <button className="btn primary nav-save" style={{ justifyContent: "center" }} disabled={!dirty} onClick={save}>
               {t("common.save")}
             </button>
@@ -439,13 +449,17 @@ export function Settings() {
             <>
               <RepoCard />
               <SupportCard />
-              <AiMarkingCard />
-              <PathField label={t("settings.saveImagesTo")} value={cfg.outputDir} folder open onChange={(v) => set({ outputDir: v })} />
-              <div className="field-row">
-                <span>{t("settings.projectFolders")}</span>
-                <Switch on={!!cfg.projectFolders} onChange={(v) => set({ projectFolders: v })} />
-              </div>
-              <span className="muted" style={{ marginTop: -10 }}>{t("settings.projectFoldersHint")}</span>
+              {admin && (
+                <>
+                  <AiMarkingCard />
+                  <PathField label={t("settings.saveImagesTo")} value={cfg.outputDir} folder open onChange={(v) => set({ outputDir: v })} />
+                  <div className="field-row">
+                    <span>{t("settings.projectFolders")}</span>
+                    <Switch on={!!cfg.projectFolders} onChange={(v) => set({ projectFolders: v })} />
+                  </div>
+                  <span className="muted" style={{ marginTop: -10 }}>{t("settings.projectFoldersHint")}</span>
+                </>
+              )}
               <label className="field">
                 <span>{t("settings.language")}</span>
                 <select className="input" value={language} onChange={(e) => {
@@ -475,16 +489,20 @@ export function Settings() {
                 />
                 <span className="muted">{t("settings.appearanceHint")}</span>
               </div>
-              <div className="field-row">
-                <span>{t("settings.keepServerRunning")}</span>
-                <Switch on={cfg.keepServerRunning} onChange={(v) => set({ keepServerRunning: v })} />
-              </div>
-              <span className="muted" style={{ marginTop: -10 }}>{t("settings.keepServerRunningHint")}</span>
-              <label className="field-row">
-                <span>{t("settings.idleUnload")}</span>
-                <input className="input" type="number" min={0} max={1440} style={{ width: 90 }} value={cfg.idleUnloadMinutes} onChange={(e) => set({ idleUnloadMinutes: Math.max(0, Number(e.target.value) || 0) })} />
-              </label>
-              <span className="muted" style={{ marginTop: -10 }}>{t("settings.idleUnloadHint")}</span>
+              {admin && (
+                <>
+                  <div className="field-row">
+                    <span>{t("settings.keepServerRunning")}</span>
+                    <Switch on={cfg.keepServerRunning} onChange={(v) => set({ keepServerRunning: v })} />
+                  </div>
+                  <span className="muted" style={{ marginTop: -10 }}>{t("settings.keepServerRunningHint")}</span>
+                  <label className="field-row">
+                    <span>{t("settings.idleUnload")}</span>
+                    <input className="input" type="number" min={0} max={1440} style={{ width: 90 }} value={cfg.idleUnloadMinutes} onChange={(e) => set({ idleUnloadMinutes: Math.max(0, Number(e.target.value) || 0) })} />
+                  </label>
+                  <span className="muted" style={{ marginTop: -10 }}>{t("settings.idleUnloadHint")}</span>
+                </>
+              )}
               {inBrowser ? (
                 <div className="field-row">
                   <span>{t("settings.browserVersion", { version: appVersion })}</span>
@@ -526,6 +544,8 @@ export function Settings() {
                 </button>
               </div>
 
+              {admin && (
+              <>
               <h4 id="settings-prompt-plus" style={{ margin: "14px 0 0", fontSize: 14, fontWeight: 600, scrollMarginTop: 12 }}>Prompt+</h4>
               <span className="muted" style={{ marginTop: -8 }}>
                 {t("settings.promptPlusIntro")}
@@ -558,10 +578,14 @@ export function Settings() {
                 max={enhancerDefaults?.max_chars ?? 20000}
                 onChange={(v) => set({ enhancerComposePrompt: v })}
               />
+              </>
+              )}
             </>
           )}
 
           {tab === "devices" && <RemoteAccess />}
+          {tab === "users" && admin && <UsersSettings />}
+          {tab === "account" && <AccountSettings />}
 
           {tab === "models" && (
             <>
@@ -861,7 +885,7 @@ export function Settings() {
           {tab === "lora" && <LoraSettings />}
           {tab === "diagnostics" && <Diagnostics />}
           {/* On a phone Save sits at the foot of the page (the tabs scroll sideways). */}
-          {tab !== "diagnostics" && tab !== "lora" && tab !== "devices" && (
+          {admin && (tab === "general" || tab === "models" || tab === "performance") && (
             <div className="modal-save">
               <button className="btn primary" disabled={!dirty} onClick={save}>
                 {t("common.save")}

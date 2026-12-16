@@ -54,12 +54,18 @@ pub fn load_hash(file: &Path) -> Option<String> {
     Some(f.password_hash)
 }
 
-/// Hashes `password` and writes it to `file` (readable by the owner only on Unix).
-pub fn set_password(file: &Path, password: &str) -> AppResult<String> {
+/// The Argon2id hash of `password`, which needs [`MIN_PASSWORD_CHARS`] characters at least.
+pub fn hash_password(password: &str) -> AppResult<String> {
     if password.chars().count() < MIN_PASSWORD_CHARS {
         return Err(AppError::invalid(format!("Use at least {MIN_PASSWORD_CHARS} characters.")));
     }
-    let hash = Argon2::default().hash_password(password.as_bytes()).map_err(AppError::internal)?.to_string();
+    Ok(Argon2::default().hash_password(password.as_bytes()).map_err(AppError::internal)?.to_string())
+}
+
+/// Hashes `password` and writes it to `file` (readable by the owner only on Unix): the admin
+/// account's password (`users.rs`).
+pub fn set_password(file: &Path, password: &str) -> AppResult<String> {
+    let hash = hash_password(password)?;
     let body = serde_json::to_string_pretty(&AuthFile { password_hash: hash.clone() }).map_err(AppError::internal)?;
     let tmp = file.with_extension("json.tmp");
     std::fs::write(&tmp, body).map_err(|e| AppError::io("save the password", &tmp, e))?;
@@ -140,12 +146,29 @@ fn unix_secs(t: SystemTime) -> u64 {
 }
 
 /// What `remote-sessions.json` holds: never a cookie value, only its SHA-256 (a copy of the file
-/// signs no one in), and the SHA-256 of the password hash the sessions were opened under.
+/// signs no one in), and the SHA-256 of admin's password hash its sessions were opened under.
 #[derive(Serialize, Deserialize, Default)]
 struct SessionsFile {
     password: String,
     /// SHA-256 of the cookie value → expiry (seconds since 1970).
     sessions: HashMap<String, u64>,
+    /// SHA-256 of the cookie value → the account signed in (`users.rs`). None: admin (sessions
+    /// from before accounts, and admin's own).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    users: HashMap<String, String>,
+}
+
+impl SessionsFile {
+    fn user_of(&self, key: &str) -> &str {
+        self.users.get(key).map(String::as_str).unwrap_or(crate::users::ADMIN_ID)
+    }
+
+    /// Drops the sessions `keep` refuses, and their owners.
+    fn retain(&mut self, mut keep: impl FnMut(&str, u64, &str) -> bool) {
+        let users = std::mem::take(&mut self.users);
+        self.sessions.retain(|k, exp| keep(k, *exp, users.get(k).map(String::as_str).unwrap_or(crate::users::ADMIN_ID)));
+        self.users = users.into_iter().filter(|(k, _)| self.sessions.contains_key(k)).collect();
+    }
 }
 
 /// Signed-in browsers. Wall-clock expiry, so it means the same after a restart.
@@ -157,28 +180,31 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    /// Loads the sessions kept in `file`, minus the expired ones; all of them end if the password
-    /// changed while the service was off (`--set-password` from a terminal).
+    /// Loads the sessions kept in `file`, minus the expired ones. Admin's end if its password
+    /// changed while the service was off (`--set-password` from a terminal), and every one ends
+    /// when there is no admin password (access from other devices is closed).
     pub fn open(file: PathBuf, password_hash: Option<&str>, now: SystemTime) -> Self {
         let password = password_hash.map(sha256_hex).unwrap_or_default();
         let loaded: Option<SessionsFile> = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok());
-        let mut st = SessionsFile { password, sessions: HashMap::new() };
-        // A file that is unreadable, from another password or with nothing left goes.
+        let mut st = SessionsFile { password, ..Default::default() };
+        // A file that is unreadable or with nothing left goes.
         let mut changed = file.exists();
         if let Some(f) = loaded
-            && f.password == st.password
             && password_hash.is_some()
         {
+            let same_password = f.password == st.password;
             let n = f.sessions.len();
             let t = unix_secs(now);
-            st.sessions = f.sessions.into_iter().filter(|(_, exp)| *exp > t).collect();
+            st.sessions = f.sessions;
+            st.users = f.users;
+            st.retain(|_, exp, user| exp > t && (same_password || user != crate::users::ADMIN_ID));
             if st.sessions.len() > MAX_SESSIONS {
                 let mut by_exp: Vec<u64> = st.sessions.values().copied().collect();
                 by_exp.sort_unstable();
                 let keep_from = by_exp[by_exp.len() - MAX_SESSIONS];
-                st.sessions.retain(|_, exp| *exp >= keep_from);
+                st.retain(|_, exp, _| exp >= keep_from);
             }
-            changed = st.sessions.len() != n || st.sessions.is_empty();
+            changed = st.sessions.len() != n || st.sessions.is_empty() || !same_password;
         }
         let s = Self { file: Some(file), state: Mutex::new(st) };
         if changed {
@@ -217,37 +243,73 @@ impl Sessions {
         }
     }
 
-    pub fn create(&self, now: SystemTime) -> String {
+    /// A new session for account `user`; returns the cookie value.
+    pub fn create(&self, now: SystemTime, user: &str) -> String {
         let id = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let t = unix_secs(now);
         let mut st = self.state.lock().unwrap();
-        st.sessions.retain(|_, exp| *exp > t);
+        st.retain(|_, exp, _| exp > t);
         if st.sessions.len() >= MAX_SESSIONS
             && let Some(oldest) = st.sessions.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| k.clone())
         {
-            st.sessions.remove(&oldest);
+            st.retain(|k, _, _| k != oldest);
         }
-        st.sessions.insert(sha256_hex(&id), t + SESSION_TTL.as_secs());
+        let key = sha256_hex(&id);
+        st.sessions.insert(key.clone(), t + SESSION_TTL.as_secs());
+        if user != crate::users::ADMIN_ID {
+            st.users.insert(key, user.to_string());
+        }
         self.save(&st);
         id
     }
 
+    /// The account session `id` is signed in as, while it lasts.
+    pub fn user_of(&self, id: &str, now: SystemTime) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        let key = sha256_hex(id);
+        st.sessions.get(&key).filter(|exp| **exp > unix_secs(now)).map(|_| st.user_of(&key).to_string())
+    }
+
     pub fn valid(&self, id: &str, now: SystemTime) -> bool {
-        self.state.lock().unwrap().sessions.get(&sha256_hex(id)).is_some_and(|exp| *exp > unix_secs(now))
+        self.user_of(id, now).is_some()
     }
 
     pub fn remove(&self, id: &str) {
         let mut st = self.state.lock().unwrap();
-        if st.sessions.remove(&sha256_hex(id)).is_some() {
+        let key = sha256_hex(id);
+        if st.sessions.contains_key(&key) {
+            st.retain(|k, _, _| k != key);
             self.save(&st);
         }
     }
 
-    /// The password changed or was removed (`password_hash`: the one now in use): every
-    /// browser signs in again, after a restart too.
+    /// Ends every session of account `user` (a new password, a removed account).
+    pub fn end_user(&self, user: &str) {
+        let mut st = self.state.lock().unwrap();
+        let n = st.sessions.len();
+        st.retain(|_, _, u| u != user);
+        if st.sessions.len() != n {
+            if st.sessions.is_empty() { self.remove_file() } else { self.save(&st) }
+        }
+    }
+
+    /// Admin's password changed (`password_hash`: the one now in use): admin's browsers sign in
+    /// again, after a restart too; the other accounts stay signed in.
+    pub fn admin_password_changed(&self, password_hash: Option<&str>) {
+        self.end_user(crate::users::ADMIN_ID);
+        let mut st = self.state.lock().unwrap();
+        st.password = password_hash.map(sha256_hex).unwrap_or_default();
+        if !st.sessions.is_empty() {
+            self.save(&st);
+        }
+    }
+
+    /// Access from other devices closed or no password left (`password_hash`: the one now in
+    /// use): every browser signs in again, after a restart too.
     pub fn clear(&self, password_hash: Option<&str>) {
         let mut st = self.state.lock().unwrap();
         st.sessions.clear();
+        st.users.clear();
         st.password = password_hash.map(sha256_hex).unwrap_or_default();
         self.remove_file();
     }
@@ -285,8 +347,32 @@ pub fn browser_allowed(method: &str, path: &str) -> bool {
         ("POST", ["private", "clear"]) => true,
         ("POST", ["luts", _, "apply"]) => true,
         ("POST", ["session", "heartbeat" | "release"]) => true,
+        // Accounts: the list and changes are admin's (`admin_only`); a password, everyone's own.
+        ("GET" | "POST", ["users"]) | ("PATCH" | "DELETE", ["users", _]) => true,
+        ("POST", ["account", "password"]) => true,
         ("PATCH", ["gallery", _] | ["loras", _]) => true,
         ("DELETE", ["gallery", _] | ["loras", _] | ["luts", _] | ["setup", "legacy-upscalers"]) => true,
+        _ => false,
+    }
+}
+
+/// What only an admin may call (`users.rs`): settings, models and what the computer runs, the
+/// shared LoRAs and LUTs, the logs (they hold everyone's prompts) and the accounts. A user still
+/// reads the settings (the UI needs them) and uses the models, LoRAs and LUTs.
+#[allow(clippy::match_like_matches_macro)]
+pub fn admin_only(method: &str, path: &str) -> bool {
+    let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match (method, seg.as_slice()) {
+        ("PUT", ["config"]) => true,
+        ("POST", ["setup", "install" | "gpu"] | ["setup", "install", "cancel"]) => true,
+        ("DELETE", ["setup", "legacy-upscalers"]) => true,
+        ("POST", ["models", ..]) => true,
+        ("POST", ["upscalers", _, "download"]) => true,
+        ("POST", ["backend", "stop" | "restart"]) => true,
+        ("POST", ["loras"]) | ("PATCH" | "DELETE", ["loras", _]) => true,
+        ("POST", ["luts", "import"]) | ("DELETE", ["luts", _]) => true,
+        ("GET", ["logs" | "diagnostics"]) => true,
+        (_, ["users", ..]) => true,
         _ => false,
     }
 }
@@ -364,8 +450,8 @@ mod tests {
     fn sessions_expire_and_end_with_a_new_password() {
         let s = Sessions::default();
         let t = SystemTime::now();
-        let a = s.create(t);
-        let b = s.create(t);
+        let a = s.create(t, crate::users::ADMIN_ID);
+        let b = s.create(t, crate::users::ADMIN_ID);
         assert_ne!(a, b);
         assert_eq!(a.len(), 64);
         assert!(s.valid(&a, t) && s.valid(&b, t));
@@ -383,8 +469,8 @@ mod tests {
         let f = sessions_file(dir.path());
         let t = SystemTime::now();
         let s = Sessions::open(f.clone(), Some("hash-1"), t);
-        let a = s.create(t);
-        let b = s.create(t);
+        let a = s.create(t, crate::users::ADMIN_ID);
+        let b = s.create(t, crate::users::ADMIN_ID);
         s.remove(&b);
         let text = std::fs::read_to_string(&f).unwrap();
         assert!(!text.contains(&a), "the cookie value is never written");
@@ -396,7 +482,7 @@ mod tests {
         let s = Sessions::open(f.clone(), Some("hash-2"), t);
         assert!(!s.valid(&a, t));
         assert!(!f.exists());
-        let c = s.create(t);
+        let c = s.create(t, crate::users::ADMIN_ID);
         assert!(!Sessions::open(f.clone(), None, t).valid(&c, t));
     }
 
@@ -406,8 +492,8 @@ mod tests {
         let f = sessions_file(dir.path());
         let t = SystemTime::now();
         let s = Sessions::open(f.clone(), Some("h"), t);
-        let old = s.create(t);
-        let new = s.create(t + Duration::from_secs(86_400));
+        let old = s.create(t, crate::users::ADMIN_ID);
+        let new = s.create(t + Duration::from_secs(86_400), crate::users::ADMIN_ID);
         let later = t + SESSION_TTL + Duration::from_secs(60);
         let s = Sessions::open(f.clone(), Some("h"), later);
         assert!(!s.valid(&old, later) && s.valid(&new, later));
@@ -423,17 +509,45 @@ mod tests {
         let f = sessions_file(dir.path());
         let t = SystemTime::now();
         let s = Sessions::open(f.clone(), Some("h"), t);
-        let a = s.create(t);
+        let a = s.create(t, crate::users::ADMIN_ID);
         assert!(f.exists());
         s.clear(Some("new"));
         assert!(!f.exists() && !s.valid(&a, t));
         assert!(!Sessions::open(f.clone(), Some("h"), t).valid(&a, t), "not back after a restart");
         // New sign-ins are kept under the new password.
-        let b = s.create(t);
+        let b = s.create(t, crate::users::ADMIN_ID);
         assert!(Sessions::open(f.clone(), Some("new"), t).valid(&b, t));
         std::fs::write(&f, "not json").unwrap();
         assert!(!Sessions::open(f.clone(), Some("new"), t).valid(&b, t), "a broken file counts as none");
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn sessions_belong_to_an_account_and_end_with_its_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = sessions_file(dir.path());
+        let t = SystemTime::now();
+        let s = Sessions::open(f.clone(), Some("h"), t);
+        let admin = s.create(t, crate::users::ADMIN_ID);
+        let ana = s.create(t, "u_ana");
+        let ana2 = s.create(t, "u_ana");
+        let bob = s.create(t, "u_bob");
+        assert_eq!(s.user_of(&admin, t).as_deref(), Some("admin"));
+        assert_eq!(s.user_of(&ana, t).as_deref(), Some("u_ana"));
+        assert!(!std::fs::read_to_string(&f).unwrap().contains(&ana));
+        // Restart: each keeps its account.
+        let s = Sessions::open(f.clone(), Some("h"), t);
+        assert_eq!(s.user_of(&bob, t).as_deref(), Some("u_bob"));
+        s.end_user("u_ana");
+        assert!(!s.valid(&ana, t) && !s.valid(&ana2, t) && s.valid(&bob, t) && s.valid(&admin, t));
+        // Admin's new password ends admin's sessions only, now and after a restart.
+        s.admin_password_changed(Some("h2"));
+        assert!(!s.valid(&admin, t) && s.valid(&bob, t));
+        let admin2 = s.create(t, crate::users::ADMIN_ID);
+        let s = Sessions::open(f.clone(), Some("h3"), t);
+        assert!(!s.valid(&admin2, t) && s.valid(&bob, t), "set while off: admin signs in again");
+        // No admin password at all: access is closed, nobody stays signed in.
+        assert!(!Sessions::open(f.clone(), None, t).valid(&bob, t));
     }
 
     #[test]
@@ -442,7 +556,7 @@ mod tests {
         let f = sessions_file(dir.path());
         let t = SystemTime::now();
         let sessions = (0..MAX_SESSIONS as u64 + 5).map(|i| (format!("{i}"), unix_secs(t) + 1000 + i)).collect();
-        std::fs::write(&f, serde_json::to_string(&SessionsFile { password: sha256_hex("h"), sessions }).unwrap()).unwrap();
+        std::fs::write(&f, serde_json::to_string(&SessionsFile { password: sha256_hex("h"), sessions, ..Default::default() }).unwrap()).unwrap();
         let s = Sessions::open(f.clone(), Some("h"), t);
         let st = s.state.lock().unwrap();
         assert_eq!(st.sessions.len(), MAX_SESSIONS);
@@ -496,6 +610,42 @@ mod tests {
         ] {
             assert!(!browser_allowed(m, p), "{m} {p}");
         }
+    }
+
+    #[test]
+    fn only_admins_change_settings_and_accounts() {
+        for (m, p) in [
+            ("PUT", "/config"),
+            ("POST", "/setup/install"),
+            ("POST", "/setup/gpu"),
+            ("POST", "/models/use"),
+            ("POST", "/upscalers/x/download"),
+            ("POST", "/backend/restart"),
+            ("PATCH", "/loras/a"),
+            ("DELETE", "/luts/a"),
+            ("GET", "/logs"),
+            ("GET", "/diagnostics"),
+            ("GET", "/users"),
+            ("POST", "/users"),
+            ("PATCH", "/users/u_a"),
+            ("DELETE", "/users/u_a"),
+        ] {
+            assert!(admin_only(m, p), "{m} {p}");
+        }
+        for (m, p) in [
+            ("GET", "/config"),
+            ("POST", "/jobs"),
+            ("GET", "/jobs"),
+            ("POST", "/backend/start"),
+            ("GET", "/loras"),
+            ("POST", "/luts/a/apply"),
+            ("POST", "/account/password"),
+            ("POST", "/segment/download"),
+            ("GET", "/gallery"),
+        ] {
+            assert!(!admin_only(m, p), "{m} {p}");
+        }
+        assert!(browser_allowed("POST", "/account/password") && browser_allowed("GET", "/users"));
     }
 
     #[test]

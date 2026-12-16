@@ -1,7 +1,8 @@
 // The top bar: the project's title, then undo/redo, the update pill, the status capsule,
 // private mode, the Help menu (shortcuts, video guides, prompt tips) and (only while the sidebar is hidden) Settings, then the window's
 // buttons. Its own file so the launch video (marketing/video) shows the same bar.
-import { ArrowDownToLine, CircleHelp, CirclePlay, EyeOff, Keyboard, Lightbulb, PanelLeft, Redo2, Settings, SquarePen, Undo2 } from "lucide-react";
+import { ArrowDownToLine, CircleHelp, CirclePlay, EyeOff, Hourglass, Keyboard, Lightbulb, PanelLeft, Redo2, Settings, SquarePen, Undo2 } from "lucide-react";
+import { formatDuration, queueAhead } from "../lib/logic";
 import type { ReactNode } from "react";
 import { api } from "../lib/api";
 import { native } from "../lib/native";
@@ -159,6 +160,22 @@ export function HelpMenu() {
   );
 }
 
+/** The shared queue, while other accounts' work is in it: how many jobs and about how long, so a
+ * person knows what theirs waits for. Hidden when only one's own jobs run (their cards show it). */
+function QueueChip() {
+  const jobs = useStore((s) => s.jobs);
+  const list = Object.values(jobs);
+  if (!list.some((j) => j.redacted && !["done", "failed", "cancelled"].includes(j.status))) return null;
+  const { count, seconds } = queueAhead(list, Date.now());
+  if (!count) return null;
+  const label = t("topBar.queue", { count, time: formatDuration(seconds) });
+  return (
+    <span className="queue-chip" title={t("topBar.queueTooltip")} aria-label={label}>
+      <Hourglass size={14} /> {label}
+    </span>
+  );
+}
+
 export function TopBar() {
   const overlay = useStore((s) => s.overlay);
   const needsSetup = useStore((s) => s.needsSetup);
@@ -182,6 +199,7 @@ export function TopBar() {
       <div className="toolbar" data-tauri-drag-region>
         {!needsSetup && <HistoryButtons />}
         <UpdatePill />
+        <QueueChip />
         <StatusIndicator />
         {!needsSetup && <PrivateToggle />}
         <HelpMenu />

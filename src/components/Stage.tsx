@@ -4,7 +4,7 @@ import {
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, urls } from "../lib/api";
 import {
-  compareBase, composerFromRecord, formatDuration, jobLabel, type JobClock, lutInfo, lutLabel, MAX_UPSCALE_AREA, MAX_UPSCALE_SIDE, MODE_LABEL, pipelineSummary, remainingSeconds, sizeForWidth, upscaleRequest, arcLayout,
+  compareBase, composerFromRecord, formatDuration, jobLabel, queueAhead, type JobClock, lutInfo, lutLabel, MAX_UPSCALE_AREA, MAX_UPSCALE_SIDE, MODE_LABEL, pipelineSummary, remainingSeconds, sizeForWidth, upscaleRequest, arcLayout,
   upscalerLabel, upscaleTargets, variationRequest, moreLikeThisRequest, MORE_LIKE_THIS, imageName, type LinkKind, type TimelineLink,
 } from "../lib/logic";
 import { canCopyImage, native } from "../lib/native";
@@ -130,6 +130,15 @@ function Pending({ job, item, labels }: { job: JobView; item: SessionItem; label
   );
 }
 
+/** A waiting job: how many jobs are before it (anyone's) and about how long they take. */
+function QueueWait({ job }: { job: JobView }) {
+  const jobs = useStore((s) => s.jobs);
+  if (job.status !== "queued") return null;
+  const { count, seconds } = queueAhead(Object.values(jobs), Date.now(), job);
+  if (!count) return null;
+  return <> · {t("stage.queueWait", { count, time: formatDuration(seconds) })}</>;
+}
+
 function ProgressPhase({ job, title, pct, clock, card }: { job: JobView; title: string; pct: number; clock: JobClock; card: CardMemory }) {
   const o = job.plan?.output;
   // It fades in the first time only, not when the card comes back.
@@ -165,6 +174,7 @@ function ProgressPhase({ job, title, pct, clock, card }: { job: JobView; title: 
         </div>
         <span className="progress-detail">
           {jobLabel(job)}
+          <QueueWait job={job} />
           {o && <span className="detail-size"> · {o.width}×{o.height}</span>}
           {remain !== null && ` · ${t("stage.timeLeft", { time: formatDuration(remain) })}`}
         </span>

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  queueAhead,
   cutoutText,
   downloadIsFor,
   jobStepText,
@@ -819,5 +820,29 @@ describe("more like this", () => {
   it("is for text-to-image results only", () => {
     expect(moreLikeThisRequest({ ...g, mode: "edit" } as GenerationRecord)).toBeNull();
     expect(moreLikeThisRequest({ ...g, request: null } as unknown as GenerationRecord)).toBeNull();
+  });
+});
+
+describe("queueAhead", () => {
+  const job = (id: string, status: JobView["status"], queue_position: number, extra: Partial<JobView> = {}) =>
+    ({ id, status, queue_position, started_at: null, plan: null, estimated_seconds: null, ...extra }) as JobView;
+  const now = Date.parse("2026-12-16T10:00:00Z");
+
+  it("adds what is left of the running job and each one waiting ahead, anyone's", () => {
+    const running = job("a", "running", 0, { started_at: "2026-12-16T09:59:40Z", estimated_seconds: 50, redacted: true });
+    const first = job("b", "queued", 1, { estimated_seconds: 40, redacted: true });
+    const mine = job("c", "queued", 2);
+    const after = job("d", "queued", 3, { estimated_seconds: 99 });
+    const done = job("e", "done", 0, { estimated_seconds: 500 });
+    expect(queueAhead([running, first, mine, after, done], now, mine)).toEqual({ count: 2, seconds: 30 + 40 });
+    expect(queueAhead([running, first, mine, after, done], now)).toEqual({ count: 4, seconds: 30 + 40 + 30 + 99 });
+  });
+
+  it("counts a job past its estimate as nearly done, and one without an estimate as typical", () => {
+    const late = job("a", "running", 0, { started_at: "2026-12-16T09:58:00Z", estimated_seconds: 50 });
+    const mine = job("b", "queued", 1);
+    expect(queueAhead([late, mine], now, mine)).toEqual({ count: 1, seconds: 5 });
+    expect(queueAhead([job("x", "preparing", 0), mine], now, mine)).toEqual({ count: 1, seconds: 30 });
+    expect(queueAhead([mine], now, mine)).toEqual({ count: 0, seconds: 0 });
   });
 });

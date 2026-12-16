@@ -487,6 +487,30 @@ export function dayGroup(ms: number, now = Date.now()): string {
   return t("logic.dayOlder");
 }
 
+const FINISHED: JobView["status"][] = ["done", "failed", "cancelled"];
+
+/** The jobs before `job` in the shared queue (every account's; another's shows only its place and
+ * its estimate) and the seconds they should take: what is left of the jobs running now, plus the
+ * whole estimate of each one waiting ahead. With no `job`, the whole queue. A job without an
+ * estimate counts as a typical one (30 s); one running past its estimate, a tenth of it. */
+export function queueAhead(all: JobView[], nowMs: number, job?: JobView): { count: number; seconds: number } {
+  const est = (j: JobView) => j.plan?.estimated_seconds || j.estimated_seconds || 30;
+  let count = 0;
+  let seconds = 0;
+  for (const j of all) {
+    if (j.id === job?.id || FINISHED.includes(j.status)) continue;
+    if (j.status === "queued") {
+      if (job && (job.status !== "queued" || j.queue_position >= job.queue_position)) continue;
+      seconds += est(j);
+    } else {
+      const ran = j.started_at ? Math.max(0, (nowMs - Date.parse(j.started_at)) / 1000) : 0;
+      seconds += Math.max(est(j) * 0.1, est(j) - ran);
+    }
+    count++;
+  }
+  return { count, seconds };
+}
+
 /** Short truthful status text for a job. */
 export function jobLabel(j: JobView): string {
   switch (j.status) {

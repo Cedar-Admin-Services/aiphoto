@@ -1,10 +1,10 @@
-import { Check, ChevronDown, Folder, FolderOpen, Images, ListChecks, PanelLeftClose, Pencil, Settings, SquarePen, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, Folder, FolderOpen, Images, ListChecks, PanelLeftClose, Pencil, Settings, SquarePen, Trash2, Users, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { urls } from "../lib/api";
 import { dayGroup, projectTitle, timeAgo } from "../lib/logic";
 import { native } from "../lib/native";
-import { deleteProject, deleteProjects, newProject, renameProject, setState, switchProject, useStore } from "../lib/store";
-import { IconButton, NameField } from "./ui";
+import { deleteProject, deleteProjects, myId, newProject, renameProject, setEveryone, setState, switchProject, useStore } from "../lib/store";
+import { IconButton, NameField, Switch } from "./ui";
 import { KokonMark } from "./Welcome";
 import { t } from "../lib/i18n";
 
@@ -24,6 +24,11 @@ export function Wordmark() {
  * (or Ctrl/⌘-click, Shift-click for a range) picks several projects to remove at once. */
 export function Sidebar() {
   const projects = useStore((s) => s.projects);
+  const everyone = useStore((s) => s.everyone);
+  const accounts = useStore((s) => s.accounts);
+  // Admins with other accounts: whose work to show (their own, or everyone's).
+  const manyAccounts = Object.keys(accounts).length > 1;
+  const ownerName = (owner?: string) => (everyone && manyAccounts && (owner ?? "admin") !== myId() ? accounts[owner ?? "admin"] ?? owner : null);
   const current = useStore((s) => s.projectId);
   const empty = useStore((s) => s.session.length === 0);
   const overlay = useStore((s) => s.overlay);
@@ -134,6 +139,7 @@ export function Sidebar() {
                 ) : (
                   <span className="proj-title">{projectTitle(p.title)}</span>
                 )}
+                {ownerName(p.owner) && <span className="proj-owner">{ownerName(p.owner)}</span>}
               </span>
               {!selecting && (
                 <>
@@ -180,6 +186,12 @@ export function Sidebar() {
         <button className={`side-item ${gallery ? "on" : ""}`} onClick={() => setState({ overlay: gallery ? null : "gallery" })}>
           <Images size={16} /> {t("sidebar.allImages")}
         </button>
+        {manyAccounts && (
+          <div className="side-item side-switch" title={t("sidebar.everyoneTooltip")}>
+            <Users size={16} /> <span>{t("sidebar.everyone")}</span>
+            <Switch on={everyone} onChange={setEveryone} />
+          </div>
+        )}
       </nav>
       {projects.length > 0 && (
         <div className="side-label">

@@ -238,6 +238,12 @@ export interface JobView {
   error: AppErrorBody | null;
   notes: string[];
   detailed_progress: boolean;
+  /** Another account's job: its place, progress and estimate only (crates/qls-core/src/engine.rs `redacted`). */
+  redacted?: boolean;
+  /** Seconds it should take (its plan's estimate), kept when redacted. */
+  estimated_seconds?: number | null;
+  /** The account whose job it is (admins see it). */
+  owner?: string | null;
 }
 
 export interface InputRecord {

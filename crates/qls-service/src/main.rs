@@ -487,8 +487,8 @@ pub fn client_left(state: &AppState, kind: &str, ui_remaining: bool, remaining: 
         if n > 0 {
             tracing::info!("desktop app closed — cancelled {n} job(s)");
         }
-        // Private mode lasts as long as the window.
-        let _ = state.engine.clear_private();
+        // Private mode lasts as long as the window (the desktop app is admin; browsers' goes on).
+        let _ = state.engine.clear_private_of(qls_core::users::ADMIN_ID);
     }
     if remaining == 0 {
         state.quick_exit.store(true, std::sync::atomic::Ordering::Relaxed);

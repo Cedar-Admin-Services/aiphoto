@@ -1,12 +1,12 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { Star, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { api, ApiError, configure, setSignedOutHandler } from "./lib/api";
+import { api, ApiError, configure, setMe, setSignedOutHandler } from "./lib/api";
 import { native } from "./lib/native";
 import { inBrowser, isNarrow, useNarrow } from "./lib/platform";
 import { macEngineDefaultDue } from "./lib/logic";
 import {
-  addExampleProjects, closeStarPrompt, loadProjects, dismissToast, getState, initStarPrompt, redoVersion, refreshLoras, refreshStatus, selectItem, setState, startEvents, startTour, submitComposer, toastError, toastInfo, turnOnMacEngine, undoVersion, useStore,
+  addExampleProjects, closeStarPrompt, loadAccounts, loadProjects, dismissToast, getState, initStarPrompt, redoVersion, refreshLoras, refreshStatus, selectItem, setState, startEvents, startTour, submitComposer, toastError, toastInfo, turnOnMacEngine, undoVersion, useStore,
 } from "./lib/store";
 import { Composer, importPaths, uploadFiles } from "./components/Composer";
 import { Login } from "./components/Login";
@@ -147,13 +147,16 @@ export default function App() {
         configure(conn.baseUrl, conn.token);
         if (inBrowser) {
           // Another device: sign in first. A session that ends later (new password) reloads the page.
-          if (!(await api.session()).signed_in) {
+          const session = await api.session();
+          if (!session.signed_in) {
             if (!cancelled) setBoot("login");
             return;
           }
+          setMe(session.user);
           setSignedOutHandler(() => location.reload());
           startBrowserHeartbeat();
         }
+        void loadAccounts();
         // The project list (shared by every device) before anything adds to it.
         await loadProjects().catch(() => {});
         startEvents();

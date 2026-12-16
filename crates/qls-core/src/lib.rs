@@ -30,5 +30,6 @@ pub mod scene;
 pub mod sdcpp;
 pub mod speed;
 pub mod store;
+pub mod users;
 pub mod watermark;
 pub mod wic;

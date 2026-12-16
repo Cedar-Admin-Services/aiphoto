@@ -9,7 +9,7 @@ import { t } from "./i18n";
 import { inBrowser, isNarrow } from "./platform";
 import { useSyncExternalStore } from "react";
 import { markFresh } from "../components/Cocoon";
-import { api, ApiError, setPrivateInputs, subscribe, urls } from "./api";
+import { api, ApiError, currentUser, isAdmin, setPrivateInputs, subscribe, urls } from "./api";
 import { activeLoras, buildRequest, composing, emptyComposer, goneVersions, imageName, isGenericName, macEngineDefaultDue, needsPrompt, newKey, pageOutdated, persistentAdvanced, refFromGen, refFromInput, reviewRequest, stageFitsPreview, starPromptDue, timelineLinks, typedWords, undoTarget, versionLabels, wantsPromptReview, type CompareMode, type Composer, type Ref } from "./logic";
 import { keepLabsIn, labsChanged, labSources, loadLab, type LabStore } from "./layerDoc";
 import type { AppErrorBody, GenerationRecord, GenerationRequest, InputRecord, JobView, LoraItem, MacBenchState, ServerState, StatusResponse } from "./types";
@@ -35,6 +35,8 @@ export interface ProjectMeta {
   /** "gen:<id>" / "input:<id>" of the latest image. */
   cover: string | null;
   count: number;
+  /** The account whose project it is; absent: admin's (crates/qls-core/src/projects.rs). */
+  owner?: string;
 }
 
 export interface Toast {
@@ -67,6 +69,10 @@ export interface State {
   /** Saved projects, most recent first (empty ones are left out). */
   projects: ProjectMeta[];
   sidebar: boolean;
+  /** Admins: every account's projects and images, or only their own (the default). */
+  everyone: boolean;
+  /** Admins: account id → name, to show whose work is whose. */
+  accounts: Record<string, string>;
   jobs: Record<string, JobView>;
   composer: Composer;
   /** Last submitted prompt (Up arrow in an empty prompt brings it back). */
@@ -314,9 +320,17 @@ async function onProjectEvent(id: string, rev: number, deleted: boolean) {
   }
 }
 
+/** The account signed in ("admin" in the desktop app). */
+export const myId = () => currentUser()?.id ?? "admin";
+/** Whether a project is the signed-in account's own. */
+export const ownProject = (m: ProjectMeta) => (m.owner ?? "admin") === myId();
+// Admins see every account's projects only when they ask (Sidebar); kept per browser.
+let everyone = localStorage.getItem("kokon.everyone") === "1";
+
 function projectList(): ProjectMeta[] {
   return Object.values(projects)
     .filter((p) => p.items.length || p.meta.named)
+    .filter((p) => everyone || ownProject(p.meta))
     .map((p) => p.meta)
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
@@ -465,6 +479,8 @@ let state: State = {
   projectId: newKey(),
   projects: projectList(),
   sidebar: loadSidebar(),
+  everyone,
+  accounts: {},
   jobs: {},
   composer: emptyComposer(loadPrefs()),
   lastPrompt: "",
@@ -891,6 +907,24 @@ export async function refreshLoras() {
   }
 }
 
+/** Admins: shows every account's projects and images, or only their own. */
+export function setEveryone(on: boolean) {
+  everyone = on;
+  localStorage.setItem("kokon.everyone", on ? "1" : "0");
+  setState((s) => ({ everyone: on, projects: projectList(), galleryVersion: s.galleryVersion + 1 }));
+}
+
+/** Admins: the accounts' names, to show whose work is whose (none: one account, nothing shown). */
+export async function loadAccounts() {
+  if (!isAdmin()) return;
+  try {
+    const { users } = await api.users();
+    setState({ accounts: Object.fromEntries(users.map((u) => [u.id, u.name])) });
+  } catch {
+    /* an older service: no accounts */
+  }
+}
+
 /** Opens Settings on one of its tabs. */
 export function openSettings(tab: string, focus: string | null = null) {
   setState({ overlay: "settings", settingsTab: tab, settingsFocus: focus });
@@ -904,13 +938,14 @@ export async function addExampleProjects(): Promise<string | null> {
   let first: string | null = null;
   const added: string[] = [];
   examples.forEach((ex, i) => {
-    const have = Object.values(projects).find((p) => p.items.some((it) => it.genId === ex.generations[0]));
+    const have = Object.values(projects).find((p) => ownProject(p.meta) && p.items.some((it) => it.genId === ex.generations[0]));
     if (have) {
       first ??= have.meta.id;
       return;
     }
-    // Ids from the images: two devices adding them at once make the same projects.
-    const id = `ex-${ex.generations[0]}`;
+    // Ids from the images: two devices adding them at once make the same projects. Each account
+    // has its own copy (another's id is not theirs to save).
+    const id = myId() === "admin" ? `ex-${ex.generations[0]}` : `ex-${myId()}-${ex.generations[0]}`;
     const items: StoredItem[] = ex.generations.map((g) => ({ key: `ex-${g}`, kind: "gen", genId: g }));
     const updatedAt = now - 60_000 - i * 1000;
     projects[id] = { meta: { id, title: ex.title, named: true, updatedAt, cover: lastCover(items), count: items.length }, items, selected: items[items.length - 1].key };

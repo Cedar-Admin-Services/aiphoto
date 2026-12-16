@@ -160,7 +160,7 @@ async fn no_login_without_a_password() {
     let r = login(&a, "anything at all").await;
     assert_eq!((r.status, r.code()), (StatusCode::FORBIDDEN, "forbidden"));
     let s = send(&a, "GET", "/api/v1/auth/session", &[], None).await;
-    assert_eq!(s.body, json!({ "signed_in": false, "password_set": false }));
+    assert_eq!(s.body, json!({ "signed_in": false, "user": null, "password_set": false }));
 }
 
 #[tokio::test]
@@ -201,7 +201,8 @@ async fn a_browser_gets_the_ui_api_but_no_paths_on_the_server() {
     assert_eq!(send(&a, "GET", "/api/v1/status", &[c], None).await.status, StatusCode::OK);
     assert_eq!(send(&a, "GET", "/api/v1/gallery", &[c], None).await.status, StatusCode::OK);
     let s = send(&a, "GET", "/api/v1/auth/session", &[c], None).await;
-    assert_eq!(s.body, json!({ "signed_in": true, "password_set": true }));
+    assert_eq!((s.body["signed_in"].clone(), s.body["password_set"].clone()), (json!(true), json!(true)));
+    assert_eq!(s.body["user"]["id"], "admin", "the password from before accounts is admin's");
     for (m, p, body) in [
         ("POST", "/api/v1/inputs/import", json!({ "path": "/etc/passwd" })),
         ("POST", "/api/v1/models/scan", json!({ "dir": "/" })),
@@ -374,4 +375,116 @@ async fn fast_stickers_take_only_images_already_in_kokon() {
     assert_eq!((r.status, r.body["stopped"].clone()), (StatusCode::OK, json!(false)));
     assert_ne!(send(&a, "POST", "/api/v1/matte/cancel", &[c], Some(stop.clone())).await.status, StatusCode::OK);
     assert_eq!(send(&a, "POST", "/api/v1/matte/cancel", &[CSRF], Some(stop)).await.status, StatusCode::UNAUTHORIZED);
+}
+
+async fn sign_in_as(app: &Router, name: &str, password: &str) -> String {
+    let r = send(app, "POST", "/api/v1/auth/login", &[CSRF], Some(json!({ "username": name, "password": password }))).await;
+    assert_eq!(r.status, StatusCode::OK, "{name}: {:?}", r.body);
+    r.headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string()
+}
+
+async fn upload(app: &Router, cookie: &str, color: u8) -> String {
+    let png = qls_core::imaging::encode_png(&image::RgbaImage::from_pixel(8, 8, image::Rgba([color, 9, 9, 255])), &[], None, true).unwrap();
+    let req = Request::builder().method("POST").uri("/api/v1/inputs").header("cookie", cookie).header(CSRF.0, CSRF.1).body(Body::from(png)).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    v["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn each_account_has_its_own_library_and_only_admins_change_settings() {
+    let f = fixture(true);
+    let local = app(&f, false, "127.0.0.1");
+    let auth = format!("Bearer {}", f.state.token);
+    let t = ("authorization", auth.as_str());
+    for (name, role) in [("ana", "user"), ("bob", "user")] {
+        let r = send(&local, "POST", "/api/v1/users", &[t], Some(json!({ "name": name, "password": "password 1", "role": role }))).await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        assert!(r.body.get("password_hash").is_none());
+    }
+    assert_eq!(send(&local, "POST", "/api/v1/users", &[t], Some(json!({ "name": "ANA", "password": "password 1" }))).await.status, StatusCode::BAD_REQUEST);
+    let list = send(&local, "GET", "/api/v1/users", &[t], None).await.body;
+    let ids: HashMap<String, String> = list["users"].as_array().unwrap().iter().map(|u| (u["name"].as_str().unwrap().into(), u["id"].as_str().unwrap().into())).collect();
+
+    let a = app(&f, true, "192.168.1.50");
+    // A wrong name and a wrong password get the same answer.
+    for (n, p) in [("ana", "password 2"), ("nobody", "password 1")] {
+        let r = send(&a, "POST", "/api/v1/auth/login", &[CSRF], Some(json!({ "username": n, "password": p }))).await;
+        assert_eq!((r.status, r.body["error"]["message"].as_str().unwrap()), (StatusCode::UNAUTHORIZED, "Wrong name or password."));
+    }
+    let ana = sign_in_as(&a, "ana", "password 1").await;
+    let bob = sign_in_as(&a, "Bob", "password 1").await;
+    let admin = sign_in(&a).await;
+    let (ana, bob, admin) = (("cookie", ana.as_str()), ("cookie", bob.as_str()), ("cookie", admin.as_str()));
+    assert_eq!(send(&a, "GET", "/api/v1/auth/session", &[ana], None).await.body["user"]["role"], "user");
+
+    // Settings: users read them, only admins change them or see the accounts and logs.
+    assert_eq!(send(&a, "GET", "/api/v1/config", &[ana], None).await.status, StatusCode::OK);
+    for (m, p, body) in [
+        ("PUT", "/api/v1/config", Some(json!({}))),
+        ("GET", "/api/v1/users", None),
+        ("POST", "/api/v1/users", Some(json!({ "name": "eve", "password": "password 1", "role": "admin" }))),
+        ("DELETE", "/api/v1/users/admin", None),
+        ("GET", "/api/v1/logs", None),
+        ("POST", "/api/v1/backend/restart", Some(json!({}))),
+        ("POST", "/api/v1/models/use", Some(json!({}))),
+    ] {
+        let r = send(&a, m, p, &[ana, CSRF], body).await;
+        assert_eq!((r.status, r.code()), (StatusCode::FORBIDDEN, "forbidden"), "{m} {p}");
+    }
+    assert_eq!(send(&a, "GET", "/api/v1/users", &[admin], None).await.status, StatusCode::OK);
+
+    // Uploads and results: each account sees its own; admins see everyone's.
+    let ana_in = upload(&a, ana.1, 1).await;
+    assert_eq!(send(&a, "GET", &format!("/api/v1/inputs/{ana_in}"), &[ana], None).await.status, StatusCode::OK);
+    assert_eq!(send(&a, "GET", &format!("/api/v1/inputs/{ana_in}"), &[bob], None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(send(&a, "GET", &format!("/api/v1/inputs/{ana_in}/thumb"), &[bob], None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(send(&a, "GET", &format!("/api/v1/inputs/{ana_in}"), &[admin], None).await.status, StatusCode::OK);
+    let made = f.state.engine.save_layers(&format!("input:{ana_in}"), None, false, None, Some(&ids["ana"])).unwrap();
+    let total = |who: (&'static str, &str)| {
+        let a = a.clone();
+        let who = (who.0, who.1.to_string());
+        async move { send(&a, "GET", "/api/v1/gallery", &[(who.0, who.1.as_str())], None).await.body["total"].as_u64().unwrap() }
+    };
+    assert_eq!((total(ana).await, total(bob).await, total(admin).await), (1, 0, 1));
+    let g = format!("/api/v1/gallery/{}", made.id);
+    for (m, p) in [("GET", g.clone()), ("GET", format!("{g}/image")), ("GET", format!("{g}/thumb")), ("DELETE", g.clone())] {
+        assert_eq!(send(&a, m, &p, &[bob, CSRF], None).await.status, StatusCode::NOT_FOUND, "{m} {p}");
+    }
+    assert_eq!(send(&a, "GET", &g, &[ana], None).await.body["owner"], ids["ana"].as_str());
+    // Bob cannot use Ana's image in a job or a plan.
+    let r = send(&a, "POST", "/api/v1/plan", &[bob, CSRF], Some(json!({ "prompt": "x", "mode": "edit", "images": [format!("gen:{}", made.id)] }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = send(&a, "POST", "/api/v1/jobs", &[bob, CSRF], Some(json!({ "prompt": "x", "mode": "edit", "images": [format!("input:{ana_in}")] }))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // Projects: Ana's stays hers; Bob can neither list, read nor overwrite it.
+    let project = |title: &str| json!({ "project": { "meta": { "id": "p1", "title": title, "updatedAt": 1.0 }, "items": [] } });
+    assert_eq!(send(&a, "PUT", "/api/v1/projects/p1", &[ana, CSRF], Some(project("mine"))).await.status, StatusCode::OK);
+    assert_eq!(send(&a, "GET", "/api/v1/projects", &[bob], None).await.body["projects"], json!([]));
+    assert_eq!(send(&a, "GET", "/api/v1/projects/p1", &[bob], None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(send(&a, "PUT", "/api/v1/projects/p1", &[bob, CSRF], Some(project("taken"))).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(send(&a, "DELETE", "/api/v1/projects/p1", &[bob, CSRF], None).await.status, StatusCode::NOT_FOUND);
+    let all = send(&a, "GET", "/api/v1/projects", &[admin], None).await.body;
+    assert_eq!(all["projects"][0]["meta"]["owner"], ids["ana"].as_str());
+    assert_eq!(all["projects"][0]["meta"]["title"], "mine");
+
+    // Own password: the current one is needed; the other browsers sign in again, this one stays.
+    let r = send(&a, "POST", "/api/v1/account/password", &[bob, CSRF], Some(json!({ "current": "wrong one", "password": "password 2" }))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = send(&a, "POST", "/api/v1/account/password", &[bob, CSRF], Some(json!({ "current": "password 1", "password": "password 2" }))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let bob2 = r.headers[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+    assert_eq!(send(&a, "GET", "/api/v1/status", &[bob], None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&a, "GET", "/api/v1/status", &[("cookie", bob2.as_str())], None).await.status, StatusCode::OK);
+
+    // Admin's new password signs admin out, not the others; a removed account is signed out.
+    f.state.remote.set_password("new admin password").unwrap();
+    assert_eq!(send(&a, "GET", "/api/v1/status", &[admin], None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&a, "GET", "/api/v1/status", &[ana], None).await.status, StatusCode::OK);
+    let r = send(&local, "DELETE", &format!("/api/v1/users/{}", ids["ana"]), &[t], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(send(&a, "GET", "/api/v1/status", &[ana], None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&local, "DELETE", "/api/v1/users/admin", &[t], None).await.status, StatusCode::BAD_REQUEST);
 }

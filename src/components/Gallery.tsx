@@ -1,9 +1,9 @@
 import { ArrowLeft, Check, FolderOpen, Heart, Loader2, Maximize2, Search, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, urls } from "../lib/api";
+import { api, isAdmin, urls } from "../lib/api";
 import { native } from "../lib/native";
 import { inBrowser, isNarrow } from "../lib/platform";
-import { forgetGeneration, openGeneration, setState, toastError, useStore } from "../lib/store";
+import { forgetGeneration, myId, openGeneration, setState, toastError, useStore } from "../lib/store";
 import { MODE_LABEL, neighbourAfterRemoval, previewIndex } from "../lib/logic";
 import type { GenerationRecord } from "../lib/types";
 import { DevelopImg } from "./Develop";
@@ -39,6 +39,9 @@ export function Gallery() {
   const selectingNow = useRef(selecting);
   selectingNow.current = selecting;
 
+  // Admins: their own images, or every account's (Sidebar → Everyone's work). Users: their own.
+  const everyone = useStore((s) => s.everyone);
+  const owner = isAdmin() ? (everyone ? "all" : myId()) : undefined;
   /** Loads `count` images from `offset` (the first page replaces the list). */
   const load = useCallback(
     async (offset: number, count = PAGE) => {
@@ -47,7 +50,7 @@ export function Gallery() {
         const got: GenerationRecord[] = [];
         let all = 0;
         do {
-          const r = await api.gallery({ q, favorites, sort, limit: Math.min(MAX_PAGE, count - got.length), offset: offset + got.length });
+          const r = await api.gallery({ q, favorites, sort, owner, limit: Math.min(MAX_PAGE, count - got.length), offset: offset + got.length });
           got.push(...r.items);
           all = r.total;
           if (r.items.length === 0) break;
@@ -60,7 +63,7 @@ export function Gallery() {
         setLoading(false);
       }
     },
-    [q, favorites, sort],
+    [q, favorites, sort, owner],
   );
 
   // A new search, filter or sort starts from the first page; a refresh (a new image was made)

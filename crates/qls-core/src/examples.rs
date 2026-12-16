@@ -92,7 +92,9 @@ pub struct ExampleProject {
 impl Engine {
     /// Adds the example projects to the gallery (again, if they were deleted) and returns
     /// them. Ids are fixed, so calling this twice does not duplicate anything.
-    pub fn install_examples(&self) -> AppResult<Vec<ExampleProject>> {
+    /// `owner`: the account installing them; the examples are everyone's (see
+    /// [`GenerationRecord::is_example`]), their inputs are recorded as its too.
+    pub fn install_examples(&self, owner: Option<&str>) -> AppResult<Vec<ExampleProject>> {
         let store = &self.store;
         let dir = store.examples_dir();
         std::fs::create_dir_all(&dir).map_err(|e| AppError::io("create the examples folder", &dir, e))?;
@@ -106,6 +108,10 @@ impl Engine {
                 if let Ok(g) = store.get_generation(&id)
                     && Path::new(&g.file_path).is_file()
                 {
+                    // Installed by another account: its images (compare's "before") are this one's too.
+                    for r in g.references.iter().map(|r| r.input_id.as_str()).chain(g.mask_input_id.as_deref()) {
+                        store.add_input_owner(r, owner)?;
+                    }
                     ids.push(id);
                     prev = Some(g);
                     continue;
@@ -114,11 +120,11 @@ impl Engine {
                 let img = imaging::decode_image(s.image)?.pixels;
                 // The previous version as this one's reference, the way an edit records it.
                 let reference: Option<InputRecord> = match &prev {
-                    Some(p) => Some(store.put_input(&std::fs::read(&p.file_path).map_err(|e| AppError::io("read the example", Path::new(&p.file_path), e))?, Some(&format!("{}.jpg", p.id)), Some(&p.file_path))?),
+                    Some(p) => Some(store.put_input_for(&std::fs::read(&p.file_path).map_err(|e| AppError::io("read the example", Path::new(&p.file_path), e))?, Some(&format!("{}.jpg", p.id)), Some(&p.file_path), owner)?),
                     None => None,
                 };
                 let mask = match s.inpaint {
-                    Some((_, png)) => Some(store.put_input(png, Some("mask.png"), None)?),
+                    Some((_, png)) => Some(store.put_input_for(png, Some("mask.png"), None, owner)?),
                     None => None,
                 };
                 let request = GenerationRequest {
@@ -177,6 +183,7 @@ impl Engine {
                     pipeline: None,
                     hidden: false,
                     source_type: None,
+                    owner: None,
                 };
                 // Model-made like any result: the XMP and the invisible watermark (provenance.rs).
                 let img = self.mark(&img, &mut rec, &[]).into_owned();

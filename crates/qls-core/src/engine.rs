@@ -89,6 +89,16 @@ pub struct JobView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene: Option<crate::scene::SceneReading>,
     pub client: Option<String>,
+    /// The account the job is for (`users.rs`); none: admin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Another account's job, as that account's others see it: its place, progress and time,
+    /// without its prompt, images or settings ([`JobView::redacted`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
+    /// Seconds the job is expected to take (its plan's estimate), kept when redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_seconds: Option<f32>,
     pub plan: Option<Plan>,
     pub seed: Option<i64>,
     pub results: Vec<GenerationRecord>,
@@ -96,6 +106,44 @@ pub struct JobView {
     pub notes: Vec<String>,
     /// True when progress comes from the server log (we launched it).
     pub detailed_progress: bool,
+}
+
+impl JobView {
+    /// What another account sees of this job: where it is in the queue, its progress and how long
+    /// it should take, so they know how long theirs waits; never its prompt, images, plan, seed,
+    /// results, notes or error, nor whose it is.
+    pub fn redacted(&self) -> JobView {
+        JobView {
+            id: self.id.clone(),
+            status: self.status,
+            stage: self.stage,
+            step: self.step,
+            image: self.image,
+            seconds_per_step: self.seconds_per_step,
+            queue_position: self.queue_position,
+            created_at: self.created_at.clone(),
+            started_at: self.started_at.clone(),
+            finished_at: self.finished_at.clone(),
+            prompt: String::new(),
+            enhanced_prompt: None,
+            scene: None,
+            client: None,
+            owner: None,
+            redacted: true,
+            estimated_seconds: self.plan.as_ref().map(|p| p.estimated_seconds).or(self.estimated_seconds),
+            plan: None,
+            seed: None,
+            results: vec![],
+            error: None,
+            notes: vec![],
+            detailed_progress: self.detailed_progress,
+        }
+    }
+
+    /// This job as `user` sees it: whole when it is theirs (or they are an admin), else redacted.
+    pub fn for_user(&self, user: &crate::users::UserView) -> JobView {
+        if user.can_see(self.owner.as_deref()) { self.clone() } else { self.redacted() }
+    }
 }
 
 struct Job {
@@ -113,11 +161,37 @@ struct Job {
 pub enum Event {
     Job { job: Box<JobView> },
     Server { state: ServerState, owned: bool, error: Option<AppError> },
-    Gallery { id: String, change: &'static str },
+    Gallery {
+        id: String,
+        change: &'static str,
+        /// Whose result: only that account (and admins) hear of it (`users.rs`).
+        #[serde(skip)]
+        owner: Option<String>,
+    },
     /// A project changed (`rev`) or was removed: the other devices reload it.
-    Projects { id: String, rev: u64, deleted: bool },
+    Projects {
+        id: String,
+        rev: u64,
+        deleted: bool,
+        /// As for `Gallery`.
+        #[serde(skip)]
+        owner: Option<String>,
+    },
     /// Settings → Performance → Benchmark this Mac.
     MacBench { bench: crate::mac_bench::BenchState },
+}
+
+impl Event {
+    /// The event as account `user` hears it: another account's job without its content, and
+    /// nothing of another account's gallery or projects (admins hear everything).
+    pub fn for_user(&self, user: &crate::users::UserView) -> Option<Event> {
+        match self {
+            Event::Job { job } => Some(Event::Job { job: Box::new(job.for_user(user)) }),
+            Event::Gallery { owner, id, .. } if !user.can_see(owner.as_deref()) && !id.starts_with("example-") => None,
+            Event::Projects { owner, .. } if !user.can_see(owner.as_deref()) => None,
+            e => Some(e.clone()),
+        }
+    }
 }
 
 pub struct Engine {
@@ -540,6 +614,38 @@ impl Engine {
 
     /// The records of project `id`'s versions (see [`crate::projects::Records`]), from either
     /// store; `None` for an unknown project.
+    /// Whether account `user` may use image `src` ("gen:<id>", "input:<id>" or, for admins
+    /// only, a file path): its own results and uploads, the examples; an admin, anything.
+    pub fn check_source(&self, src: &str, user: &crate::users::UserView) -> AppResult<()> {
+        if user.is_admin() {
+            return Ok(());
+        }
+        let ok = if let Some(id) = src.strip_prefix("gen:") {
+            self.gen_store(id).get_generation(id)?.visible_to(user)
+        } else if let Some(id) = src.strip_prefix("input:") {
+            self.input_store(id).get_input(id)?;
+            self.input_store(id).input_owned_by(id, &user.id)?
+        } else {
+            false
+        };
+        if ok { Ok(()) } else { Err(AppError::new(ErrorCode::NotFound, "That image is not in your library.")) }
+    }
+
+    /// [`Self::check_source`] for every image a request uses.
+    pub fn check_request_sources(&self, req: &GenerationRequest, user: &crate::users::UserView) -> AppResult<()> {
+        for src in req.images.iter().chain(req.mask.iter()).chain(req.marks.iter()) {
+            self.check_source(src, user)?;
+        }
+        // The version it continues: someone else's would show in their record's history.
+        if let Some(p) = &req.parent_id
+            && let Ok(rec) = self.gen_store(p).get_generation(p)
+            && !rec.visible_to(user)
+        {
+            return Err(AppError::new(ErrorCode::NotFound, "That image is not in your library."));
+        }
+        Ok(())
+    }
+
     pub fn project_records(&self, id: &str) -> Option<crate::projects::Records> {
         let p = self.projects.get(id)?;
         let mut out = crate::projects::Records::default();
@@ -564,7 +670,17 @@ impl Engine {
         if Arc::ptr_eq(self.gen_store(id), &self.private_store) { self.private_dir.join("out") } else { self.config().output_dir }
     }
 
-    /// Ends private mode: forgets every private record and deletes its files.
+    /// Ends private mode for account `owner` only: forgets its private records and deletes their
+    /// files (another account's private mode goes on).
+    pub fn clear_private_of(&self, owner: &str) -> AppResult<usize> {
+        let n = self.private_store.clear_owner(owner, &self.private_dir.join("out"))?;
+        if n > 0 {
+            tracing::info!("private mode cleared for one account ({n} results)");
+        }
+        Ok(n)
+    }
+
+    /// Ends private mode for everyone: forgets every private record and deletes its files.
     pub fn clear_private(&self) -> AppResult<usize> {
         let (items, _) = self.private_store.list_generations(&crate::store::ListQuery { limit: Some(500), ..Default::default() })?;
         self.private_store.clear()?;
@@ -733,7 +849,7 @@ impl Engine {
 
     pub fn emit_projects(&self, changes: Vec<crate::projects::Change>) {
         for c in changes {
-            let _ = self.events.send(Event::Projects { id: c.id, rev: c.rev, deleted: c.deleted });
+            let _ = self.events.send(Event::Projects { id: c.id, rev: c.rev, deleted: c.deleted, owner: c.owner });
         }
     }
 
@@ -835,6 +951,9 @@ impl Engine {
             enhanced_prompt: None,
             scene: None,
             client: request.client.clone(),
+            owner: request.owner.clone(),
+            redacted: false,
+            estimated_seconds: None,
             plan: None,
             seed: request.seed,
             results: vec![],
@@ -939,10 +1058,11 @@ impl Engine {
 
     /// Loads one image source: "input:<id>", "gen:<id>" or an absolute path. A private job
     /// keeps its copy of the input in the private store.
-    pub fn resolve_source(&self, src: &str, workspace: Option<&Path>, private: bool) -> AppResult<(LoadedImage, InputRecord)> {
+    /// `owner`: the account it is loaded for, recorded as one of the input's owners.
+    pub fn resolve_source(&self, src: &str, workspace: Option<&Path>, private: bool, owner: Option<&str>) -> AppResult<(LoadedImage, InputRecord)> {
         let (bytes, original_path, name) = self.read_source(src, workspace)?;
         let store = if private { &self.private_store } else { &self.store };
-        let rec = store.put_input(&bytes, name.as_deref(), original_path.as_deref())?;
+        let rec = store.put_input_for(&bytes, name.as_deref(), original_path.as_deref(), owner)?;
         let img = imaging::decode_image(&bytes)?;
         Ok((img, rec))
     }
@@ -1029,7 +1149,8 @@ impl Engine {
     /// result as a new version made from it (mode "lut"; the source stays as it is). Private
     /// when asked or when the source itself is private. Same file format as a source result.
     /// `project`: the title of the app's project it joins (its folder with `project_folders`).
-    pub fn apply_lut(&self, src: &str, name: &str, intensity: f32, private: bool, project: Option<&str>) -> AppResult<GenerationRecord> {
+    /// `owner`: the account the result is for.
+    pub fn apply_lut(&self, src: &str, name: &str, intensity: f32, private: bool, project: Option<&str>, owner: Option<&str>) -> AppResult<GenerationRecord> {
         let started = Instant::now();
         let library = self.luts();
         let lut = library.load(name)?;
@@ -1044,7 +1165,7 @@ impl Engine {
             _ => false,
         };
         let private = private || source_private;
-        let (img, input) = self.resolve_source(src, None, private)?;
+        let (img, input) = self.resolve_source(src, None, private, owner)?;
         let intensity = if intensity.is_finite() { intensity.clamp(0.0, 1.0) } else { 1.0 };
         let out = lut.apply(&img.pixels, intensity);
         library.touch(name);
@@ -1105,6 +1226,7 @@ impl Engine {
             pipeline: None,
             hidden: false,
             source_type: None,
+            owner: owner.map(str::to_owned),
         };
         let marked = self.mark(&out, &mut rec, std::slice::from_ref(&input));
         let out: &image::RgbaImage = &marked;
@@ -1115,7 +1237,7 @@ impl Engine {
         }
         store.insert_generation(&rec)?;
         if !private {
-            let _ = self.events.send(Event::Gallery { id: id.clone(), change: "added" });
+            let _ = self.events.send(Event::Gallery { id: id.clone(), change: "added", owner: owner.map(str::to_owned) });
         }
         Ok(rec)
     }
@@ -1124,15 +1246,16 @@ impl Engine {
     /// made from `from` (the image that was split): mode "layers", PNG. Private when asked or
     /// when `from` is private.
     /// `project` as in [`Self::apply_lut`].
-    pub fn save_layers(&self, image: &str, from: Option<&str>, private: bool, project: Option<&str>) -> AppResult<GenerationRecord> {
+    /// `owner`: the account the result is for.
+    pub fn save_layers(&self, image: &str, from: Option<&str>, private: bool, project: Option<&str>, owner: Option<&str>) -> AppResult<GenerationRecord> {
         let parent = match from.and_then(|f| f.strip_prefix("gen:")) {
             Some(id) => self.gen_store(id).get_generation(id).ok(),
             None => None,
         };
         let private = private || parent.as_ref().is_some_and(|p| Arc::ptr_eq(self.gen_store(&p.id), &self.private_store));
-        let (img, flat) = self.resolve_source(image, None, private)?;
+        let (img, flat) = self.resolve_source(image, None, private, owner)?;
         // Compare's "before" is the photo the lab was opened on, not the saved image itself.
-        let input = from.and_then(|f| self.resolve_source(f, None, private).ok()).map(|(_, r)| r).unwrap_or(flat);
+        let input = from.and_then(|f| self.resolve_source(f, None, private, owner).ok()).map(|(_, r)| r).unwrap_or(flat);
         let cfg = self.config();
         let id = new_id();
         let now = chrono::Local::now();
@@ -1179,6 +1302,7 @@ impl Engine {
             pipeline: None,
             hidden: false,
             source_type: None,
+            owner: owner.map(str::to_owned),
         };
         let marked = self.mark(&out, &mut rec, std::slice::from_ref(&input));
         let out: &image::RgbaImage = &marked;
@@ -1188,7 +1312,7 @@ impl Engine {
         }
         store.insert_generation(&rec)?;
         if !private {
-            let _ = self.events.send(Event::Gallery { id: id.clone(), change: "added" });
+            let _ = self.events.send(Event::Gallery { id: id.clone(), change: "added", owner: owner.map(str::to_owned) });
         }
         Ok(rec)
     }
@@ -1242,20 +1366,20 @@ impl Engine {
             let mut metas = Vec::new();
             let mut seeds = Vec::new();
             for s in &req2.images {
-                let (img, rec) = this.resolve_source(s, ws.as_deref(), req2.private)?;
+                let (img, rec) = this.resolve_source(s, ws.as_deref(), req2.private, req2.owner.as_deref())?;
                 seeds.extend(this.reference_seeds(s, &img, &rec));
                 images.push(img);
                 metas.push(rec);
             }
             let mask = match &req2.mask {
                 Some(m) => {
-                    let (img, rec) = this.resolve_source(m, ws.as_deref(), req2.private)?;
+                    let (img, rec) = this.resolve_source(m, ws.as_deref(), req2.private, req2.owner.as_deref())?;
                     Some((imaging::mask_from_image(&img), rec))
                 }
                 None => None,
             };
             let marks = match &req2.marks {
-                Some(m) => Some(this.resolve_source(m, ws.as_deref(), req2.private)?.0.pixels),
+                Some(m) => Some(this.resolve_source(m, ws.as_deref(), req2.private, req2.owner.as_deref())?.0.pixels),
                 None => None,
             };
             Ok((images, metas, mask, marks, seeds))
@@ -1565,7 +1689,7 @@ impl Engine {
             })
             .await?;
             if !request.private {
-                let _ = self.events.send(Event::Gallery { id: rec.id.clone(), change: "added" });
+                let _ = self.events.send(Event::Gallery { id: rec.id.clone(), change: "added", owner: rec.owner.clone() });
             }
             records.push(rec);
         }
@@ -1980,6 +2104,7 @@ impl Engine {
             pipeline,
             hidden: req.hidden,
             source_type: None,
+            owner: req.owner.clone(),
         };
         rec.notes.extend(hdr_note);
         // The invisible AI watermark goes into the pixels every copy is made from (the file, the
@@ -2572,7 +2697,7 @@ mod tests {
         assert!(e.store.get_input(&input.id).is_err());
         assert!(Arc::ptr_eq(e.input_store(&input.id), &e.private_store));
         assert!(Path::new(&input.path).starts_with(dir.path().join("private")));
-        let (_, rec) = e.resolve_source(&format!("input:{}", input.id), None, true).unwrap();
+        let (_, rec) = e.resolve_source(&format!("input:{}", input.id), None, true, None).unwrap();
         assert_eq!(rec.id, input.id);
         assert!(e.store.get_input(&input.id).is_err(), "a private job does not copy its input into the gallery");
         // Ending private mode deletes records and files.
@@ -2597,7 +2722,7 @@ mod tests {
         let e = Engine::new(cfg, dir.path()).unwrap();
         let img = image::RgbaImage::from_fn(400, 300, |x, y| image::Rgba([(x / 2) as u8, (y / 2) as u8, 90, 255]));
         let input = e.store.put_input(&imaging::encode_png(&img, &[], None, false).unwrap(), Some("lab.png"), None).unwrap();
-        let rec = e.save_layers(&format!("input:{}", input.id), None, false, None).unwrap();
+        let rec = e.save_layers(&format!("input:{}", input.id), None, false, None, None).unwrap();
         let bytes = std::fs::read(&rec.file_path).unwrap();
         assert_eq!(crate::provenance::declared_ai_type(&bytes), Some("compositeWithTrainedAlgorithmicMedia"));
         let saved = imaging::decode_image(&bytes).unwrap().pixels;
@@ -2631,18 +2756,18 @@ mod tests {
         let preview = e.lut_preview(&src, &lut.name, 1024).unwrap();
         assert_eq!(preview.1, "image/jpeg");
 
-        let rec = e.apply_lut(&src, &lut.name, 0.5, false, None).unwrap();
+        let rec = e.apply_lut(&src, &lut.name, 0.5, false, None, None).unwrap();
         assert_eq!((rec.mode.as_str(), rec.width, rec.height), ("lut", 16, 8));
         // A LUT of a camera photo is not AI-made (XMP "enhanced", no watermark), nor is a LUT of that.
         assert!(!crate::provenance::is_ai(&rec) && rec.source_type.is_none());
         assert_eq!(crate::provenance::declared_ai_type(&std::fs::read(&rec.file_path).unwrap()), None);
-        let twice = e.apply_lut(&format!("gen:{}", rec.id), &lut.name, 0.5, false, None).unwrap();
+        let twice = e.apply_lut(&format!("gen:{}", rec.id), &lut.name, 0.5, false, None, None).unwrap();
         assert_eq!((twice.source_type.as_deref(), crate::provenance::is_ai(&twice)), (Some("algorithmicallyEnhanced"), false));
         // An imported image that says it was AI-made stays marked so (the Code's Measure 1.2).
         let ai_rec = test_record("ai", 1, "ai.jpg");
         let ai = crate::provenance::jpeg_with_xmp(&imaging::encode_jpeg(&image::RgbaImage::from_pixel(16, 8, image::Rgba([9, 9, 9, 255])), 90).unwrap(), &crate::provenance::xmp(&GenerationRecord { mode: "generate".into(), ..ai_rec }));
         let ai_input = e.store.put_input(&ai, Some("from-another-app.jpg"), None).unwrap();
-        let kept = e.apply_lut(&format!("input:{}", ai_input.id), &lut.name, 0.5, false, None).unwrap();
+        let kept = e.apply_lut(&format!("input:{}", ai_input.id), &lut.name, 0.5, false, None, None).unwrap();
         assert_eq!(kept.source_type.as_deref(), Some("trainedAlgorithmicMedia"));
         assert_eq!(crate::provenance::declared_ai_type(&std::fs::read(&kept.file_path).unwrap()), Some("trainedAlgorithmicMedia"));
         assert_eq!(rec.request["images"][0], src.as_str(), "made from the source (timeline link)");
@@ -2654,15 +2779,15 @@ mod tests {
         assert!(e.store.get_generation(&rec.id).is_ok());
 
         // A result of a result keeps its format and parent; private sources stay private.
-        let again = e.apply_lut(&format!("gen:{}", rec.id), &lut.name, 1.0, false, None).unwrap();
+        let again = e.apply_lut(&format!("gen:{}", rec.id), &lut.name, 1.0, false, None, None).unwrap();
         assert_eq!(again.parent_id.as_deref(), Some(rec.id.as_str()));
         let other = imaging::encode_png(&image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])), &[], None, false).unwrap();
         let secret = e.private_store.put_input(&other, Some("secret.png"), None).unwrap();
-        let p = e.apply_lut(&format!("input:{}", secret.id), &lut.name, 1.0, false, None).unwrap();
+        let p = e.apply_lut(&format!("input:{}", secret.id), &lut.name, 1.0, false, None, None).unwrap();
         assert!(e.store.get_generation(&p.id).is_err() && e.private_store.get_generation(&p.id).is_ok());
         assert!(Path::new(&p.file_path).starts_with(dir.path().join("private")));
-        assert!(e.apply_lut("C:/x.png", &lut.name, 1.0, false, None).is_err());
-        assert!(e.apply_lut(&src, "missing", 1.0, false, None).is_err());
+        assert!(e.apply_lut("C:/x.png", &lut.name, 1.0, false, None, None).is_err());
+        assert!(e.apply_lut(&src, "missing", 1.0, false, None, None).is_err());
     }
 
     #[test]
@@ -2750,7 +2875,7 @@ mod tests {
             item("gone", "gen", Some("deleted"), None),
             item("j", "job", None, None),
         ];
-        let meta = crate::projects::Meta { id: "p".into(), title: "t".into(), named: None, updated_at: 1.0, cover: None, count: 0 };
+        let meta = crate::projects::Meta { id: "p".into(), title: "t".into(), named: None, updated_at: 1.0, cover: None, count: 0, owner: None };
         let project = crate::projects::Project { meta, items, selected: None, loras: None, rev: 0, extra: Default::default() };
         e.projects.put("p", project, &Default::default()).unwrap();
         let r = e.project_records("p").unwrap();
@@ -2773,7 +2898,7 @@ mod tests {
         let e = Engine::new(cfg, dir.path()).unwrap();
         let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255]));
         let seeds = |src: &str| {
-            let (loaded, input) = e.resolve_source(src, None, false).unwrap();
+            let (loaded, input) = e.resolve_source(src, None, false, None).unwrap();
             e.reference_seeds(src, &loaded, &input)
         };
         // A PNG with Kokon metadata, opened by path (MCP).
@@ -2811,5 +2936,45 @@ mod tests {
         for f in [&jpg, &webp] {
             assert!(f.windows(17).any(|w| w == b"DigitalSourceType"));
         }
+    }
+
+    #[test]
+    fn others_see_a_job_without_its_content() {
+        let v = JobView {
+            id: "j1".into(),
+            status: JobStatus::Queued,
+            stage: None,
+            step: None,
+            image: None,
+            seconds_per_step: None,
+            queue_position: 2,
+            created_at: "t".into(),
+            started_at: None,
+            finished_at: None,
+            prompt: "a secret".into(),
+            enhanced_prompt: None,
+            scene: None,
+            client: Some("web".into()),
+            owner: Some("u_ana".into()),
+            redacted: false,
+            estimated_seconds: Some(30.0),
+            plan: None,
+            seed: Some(7),
+            results: vec![],
+            error: Some(AppError::invalid("x")),
+            notes: vec!["n".into()],
+            detailed_progress: false,
+        };
+        let ana = crate::users::UserView { id: "u_ana".into(), name: "ana".into(), role: crate::users::Role::User, created_at: String::new() };
+        let bob = crate::users::UserView { id: "u_bob".into(), ..ana.clone() };
+        assert_eq!(v.for_user(&ana).prompt, "a secret");
+        assert_eq!(v.for_user(&crate::users::UserView::admin()).prompt, "a secret");
+        let r = v.for_user(&bob);
+        assert!(r.redacted);
+        assert_eq!((r.id.as_str(), r.status, r.queue_position, r.estimated_seconds), ("j1", v.status, 2, Some(30.0)));
+        assert!(r.prompt.is_empty() && r.seed.is_none() && r.error.is_none() && r.notes.is_empty());
+        assert!(r.owner.is_none() && r.client.is_none() && r.plan.is_none() && r.results.is_empty());
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("secret") && !json.contains("u_ana"), "{json}");
     }
 }

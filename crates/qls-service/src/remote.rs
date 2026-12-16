@@ -22,6 +22,7 @@ use axum::{
 use qls_core::{
     error::{AppError, ErrorCode},
     remote::{self, Limiter, SESSION_COOKIE, SESSION_TTL, Sessions},
+    users::{ADMIN_ID, Role, UserView, Users},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +37,14 @@ pub enum Caller {
     Browser,
 }
 
+/// The account a request is from (`qls_core::users`): the token acts as admin.
+#[derive(Clone, Debug)]
+pub struct Who(pub UserView);
+
+/// A browser's session cookie, for the event stream to end with it.
+#[derive(Clone, Debug)]
+pub struct SessionId(pub String);
+
 /// Header a browser adds to every request that changes something. Another site cannot send
 /// it (it would need a CORS preflight, which only the desktop origins pass), so together with
 /// the `SameSite=Strict` cookie it stops cross-site requests.
@@ -48,6 +57,8 @@ pub struct RemoteState {
     /// terminal is picked up without a restart).
     seen: Mutex<Option<SystemTime>>,
     pub sessions: Sessions,
+    /// The accounts other than admin (`users.json`).
+    pub users: Users,
     pub limiter: Limiter,
     /// `--remote`: on for this run whatever the setting says (headless, Docker).
     pub forced: bool,
@@ -74,6 +85,7 @@ impl RemoteState {
             seen: Mutex::new(seen),
             file,
             sessions,
+            users: Users::open(data_dir),
             limiter: Limiter::default(),
             forced,
             listener: Mutex::new(None),
@@ -91,6 +103,18 @@ impl RemoteState {
         self.epoch.send_modify(|e| *e += 1);
     }
 
+    /// Ends the browsers signed in as account `id` (a new password, a removed account).
+    pub fn end_user(&self, id: &str) {
+        self.sessions.end_user(id);
+        self.epoch.send_modify(|e| *e += 1);
+    }
+
+    /// Admin's password changed: admin's browsers sign in again, the other accounts stay in.
+    fn admin_password_changed(&self) {
+        self.sessions.admin_password_changed(self.hash().as_deref());
+        self.epoch.send_modify(|e| *e += 1);
+    }
+
     /// Reads the password file again if it changed; returns whether it did.
     pub fn reload_if_changed(&self) -> bool {
         let mtime = std::fs::metadata(&self.file).and_then(|m| m.modified()).ok();
@@ -104,9 +128,10 @@ impl RemoteState {
         if *h == new {
             return false;
         }
+        let closed = new.is_none();
         *h = new;
         drop(h);
-        self.end_sessions();
+        if closed { self.end_sessions() } else { self.admin_password_changed() }
         true
     }
 
@@ -114,7 +139,7 @@ impl RemoteState {
         let hash = remote::set_password(&self.file, password)?;
         *self.hash.write().unwrap() = Some(hash);
         *self.seen.lock().unwrap() = std::fs::metadata(&self.file).and_then(|m| m.modified()).ok();
-        self.end_sessions();
+        self.admin_password_changed();
         Ok(())
     }
 
@@ -215,9 +240,17 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-/// A signed-in browser (valid session cookie).
-pub fn browser_session(state: &AppState, headers: &HeaderMap) -> bool {
-    cookie_value(headers).is_some_and(|id| state.remote.sessions.valid(&id, SystemTime::now()))
+/// The account a browser is signed in as (valid session cookie, account still there), and its
+/// session cookie.
+pub fn browser_user(state: &AppState, headers: &HeaderMap) -> Option<(UserView, String)> {
+    let id = cookie_value(headers)?;
+    let user = state.remote.sessions.user_of(&id, SystemTime::now())?;
+    Some((state.remote.users.get(&user)?, id))
+}
+
+/// Whether session `id` is still signed in as an account that still exists.
+pub fn session_alive(state: &AppState, id: &str) -> bool {
+    state.remote.sessions.user_of(id, SystemTime::now()).is_some_and(|u| state.remote.users.get(&u).is_some())
 }
 
 fn peer_ip(req: &Request) -> IpAddr {
@@ -237,13 +270,18 @@ fn err(code: ErrorCode, msg: &str) -> Response {
     (StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(json!({ "error": e }))).into_response()
 }
 
-/// `GET /api/v1/auth/session`: whether this browser is signed in and a password exists.
+/// `GET /api/v1/auth/session`: whether this browser is signed in (and as whom) and a password
+/// exists.
 pub async fn session(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
-    Json(json!({ "signed_in": browser_session(&s, &headers), "password_set": s.remote.password_set() }))
+    let user = browser_user(&s, &headers).map(|(u, _)| u);
+    Json(json!({ "signed_in": user.is_some(), "user": user, "password_set": s.remote.password_set() }))
 }
 
 #[derive(Deserialize)]
 pub struct LoginBody {
+    /// The account; none or "admin": the admin account (the password from before accounts).
+    #[serde(default)]
+    username: Option<String>,
     password: String,
 }
 
@@ -262,29 +300,155 @@ pub async fn login(State(s): State<Arc<AppState>>, req: Request) -> Response {
     let Ok(body) = serde_json::from_slice::<LoginBody>(&bytes) else {
         return err(ErrorCode::InvalidInput, "Send the password as JSON: {\"password\": \"...\"}.");
     };
-    let Some(hash) = s.remote.hash() else {
+    // Accounts only exist while access is set up (admin's password).
+    let Some(admin_hash) = s.remote.hash() else {
         return err(ErrorCode::Forbidden, "No password is set. Set one in Kokon on the computer it runs on.");
     };
     if let Err(wait) = s.remote.limiter.check(ip, Instant::now()) {
         return locked(wait);
     }
-    let ok = tokio::task::spawn_blocking(move || remote::verify(&hash, &body.password)).await.unwrap_or(false);
-    if !ok {
+    let name = body.username.as_deref().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(ADMIN_ID);
+    let account = if name.eq_ignore_ascii_case(ADMIN_ID) { Some((UserView::admin(), admin_hash.clone())) } else { s.remote.users.find(name) };
+    // An unknown name costs the same check as a known one, so the answer tells nothing of which
+    // names exist.
+    let (user, hash) = match account {
+        Some((u, h)) => (Some(u), h),
+        None => (None, admin_hash),
+    };
+    let password = body.password;
+    let ok = tokio::task::spawn_blocking(move || remote::verify(&hash, &password)).await.unwrap_or(false);
+    let Some(user) = user.filter(|_| ok) else {
         let wait = s.remote.limiter.fail(ip, Instant::now());
-        tracing::warn!("wrong password from {ip}");
+        tracing::warn!("wrong name or password from {ip}");
         if wait > 0 {
             tracing::warn!("{ip} waits {wait} s after too many wrong passwords");
             return locked(wait);
         }
-        return err(ErrorCode::LoginRequired, "Wrong password.");
-    }
+        return err(ErrorCode::LoginRequired, "Wrong name or password.");
+    };
     s.remote.limiter.succeed(ip);
-    let id = s.remote.sessions.create(SystemTime::now());
-    tracing::info!("browser signed in from {ip}");
-    let cookie = format!("{SESSION_COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}", SESSION_TTL.as_secs());
-    let mut r = Json(json!({ "signed_in": true })).into_response();
-    r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    let id = s.remote.sessions.create(SystemTime::now(), &user.id);
+    tracing::info!("browser signed in from {ip} as {}", user.name);
+    let mut r = Json(json!({ "signed_in": true, "user": user })).into_response();
+    r.headers_mut().insert(header::SET_COOKIE, session_cookie(&id));
     r
+}
+
+fn session_cookie(id: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!("{SESSION_COOKIE}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}", SESSION_TTL.as_secs())).unwrap()
+}
+
+// ---------------------------------------------------------------------------------------
+// Accounts (Settings → Users, admins only; see `qls_core::remote::admin_only`)
+// ---------------------------------------------------------------------------------------
+
+type ApiResult<T> = Result<T, crate::api::ApiError>;
+
+/// `GET /api/v1/users`.
+pub async fn users_list(State(s): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "users": s.remote.users.list(), "min_password_chars": remote::MIN_PASSWORD_CHARS }))
+}
+
+#[derive(Deserialize)]
+pub struct NewUser {
+    name: String,
+    password: String,
+    #[serde(default = "default_role")]
+    role: Role,
+}
+
+fn default_role() -> Role {
+    Role::User
+}
+
+/// `POST /api/v1/users`: a new account.
+pub async fn users_create(State(s): State<Arc<AppState>>, Json(b): Json<NewUser>) -> ApiResult<Json<UserView>> {
+    let now = qls_core::store::now_rfc3339();
+    let st = s.clone();
+    let user = tokio::task::spawn_blocking(move || st.remote.users.create(&b.name, &b.password, b.role, &now)).await.map_err(AppError::internal)??;
+    tracing::info!("account {} added ({:?})", user.name, user.role);
+    Ok(Json(user))
+}
+
+#[derive(Deserialize)]
+pub struct UserPatch {
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    role: Option<Role>,
+}
+
+/// `PATCH /api/v1/users/{id}`: a new password (the account signs in again) or role.
+pub async fn users_patch(State(s): State<Arc<AppState>>, axum::extract::Path(id): axum::extract::Path<String>, Json(b): Json<UserPatch>) -> ApiResult<Json<UserView>> {
+    if s.remote.users.get(&id).is_none() {
+        return Err(AppError::new(ErrorCode::NotFound, "Unknown account.").into());
+    }
+    if let Some(role) = b.role {
+        s.remote.users.set_role(&id, role)?;
+        // A new role applies at once: the account's open pages load again.
+        s.remote.epoch.send_modify(|e| *e += 1);
+    }
+    if let Some(p) = b.password {
+        let st = s.clone();
+        let target = id.clone();
+        tokio::task::spawn_blocking(move || if target == ADMIN_ID { st.remote.set_password(&p) } else { st.remote.users.set_password(&target, &p).map(|_| ()) })
+            .await
+            .map_err(AppError::internal)??;
+        if id != ADMIN_ID {
+            s.remote.end_user(&id);
+        }
+    }
+    Ok(Json(s.remote.users.get(&id).ok_or_else(|| AppError::new(ErrorCode::NotFound, "Unknown account."))?))
+}
+
+/// `DELETE /api/v1/users/{id}`: the account goes and is signed out; what it made stays, seen
+/// by admins.
+pub async fn users_delete(State(s): State<Arc<AppState>>, axum::extract::Path(id): axum::extract::Path<String>) -> ApiResult<Json<Value>> {
+    s.remote.users.delete(&id)?;
+    s.remote.end_user(&id);
+    tracing::info!("account {id} removed");
+    Ok(Json(json!({ "deleted": id })))
+}
+
+#[derive(Deserialize)]
+pub struct OwnPassword {
+    current: String,
+    password: String,
+}
+
+/// `POST /api/v1/account/password`: the caller's own new password, with the current one. Its
+/// other browsers sign in again; this one stays signed in (a new cookie).
+pub async fn account_password(
+    State(s): State<Arc<AppState>>,
+    axum::Extension(Who(me)): axum::Extension<Who>,
+    caller: axum::Extension<Caller>,
+    headers: HeaderMap,
+    Json(b): Json<OwnPassword>,
+) -> ApiResult<Response> {
+    let hash = if me.id == ADMIN_ID { s.remote.hash() } else { s.remote.users.find(&me.name).map(|(_, h)| h) };
+    let Some(hash) = hash else {
+        return Err(AppError::new(ErrorCode::NotFound, "Unknown account.").into());
+    };
+    let current = b.current;
+    if !tokio::task::spawn_blocking(move || remote::verify(&hash, &current)).await.unwrap_or(false) {
+        return Err(AppError::new(ErrorCode::InvalidInput, "The current password is wrong.").into());
+    }
+    let st = s.clone();
+    let id = me.id.clone();
+    let password = b.password;
+    tokio::task::spawn_blocking(move || if id == ADMIN_ID { st.remote.set_password(&password) } else { st.remote.users.set_password(&id, &password).map(|_| ()) })
+        .await
+        .map_err(AppError::internal)??;
+    if me.id != ADMIN_ID {
+        s.remote.end_user(&me.id);
+    }
+    tracing::info!("{} changed their password", me.name);
+    let mut r = Json(json!({ "changed": true })).into_response();
+    if *caller == Caller::Browser && cookie_value(&headers).is_some() {
+        let id = s.remote.sessions.create(SystemTime::now(), &me.id);
+        r.headers_mut().insert(header::SET_COOKIE, session_cookie(&id));
+    }
+    Ok(r)
 }
 
 fn locked(wait: u64) -> Response {

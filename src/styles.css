@@ -731,6 +731,17 @@ pre.diag { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font
 .spin { animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .private-pill { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 999px; border: 0; background: var(--invert-bg); color: var(--invert-text); font: inherit; font-size: 13px; cursor: pointer; }
+/* The shared queue while other accounts' work is in it (TopBar QueueChip). */
+.queue-chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 999px; background: var(--ground); box-shadow: inset 0 0 0 1px var(--border); color: var(--text-2); font-size: 13px; white-space: nowrap; }
+/* Sidebar: an admin's switch between their own work and everyone's, and whose a project is. */
+.side-switch { cursor: default; }
+.side-switch > span { flex: 1; }
+.proj-owner { display: block; font-size: 11px; color: var(--text-3, var(--text-2)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Settings → Users. */
+.users-list { display: flex; flex-direction: column; gap: 8px; }
+.users-row { gap: 12px; padding: 12px 14px; }
+.users-row select.input { width: auto; flex: none; }
+.users-row .path-row { margin-top: 6px; }
 .update-pill { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 999px; border: 0; background: var(--bg); box-shadow: var(--lift); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; font-variant-numeric: tabular-nums; }
 .update-pill:hover:not(:disabled) { background: var(--surface); }
 .update-pill:disabled { cursor: default; color: var(--text-2); }

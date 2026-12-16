@@ -297,6 +297,10 @@ pub struct GenerationRequest {
     /// output folder) that is deleted when private mode ends or the service exits.
     #[serde(default)]
     pub private: bool,
+    /// The account the job is for (`users.rs`): set by the service from who sent it, whatever
+    /// the request says. None: admin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Prompt enhancer: the text encoder's LLM rewrites `prompt` into a full prompt before
     /// generating (text-to-image, compositions, edits, combines; engines with text generation only).
     #[serde(default)]

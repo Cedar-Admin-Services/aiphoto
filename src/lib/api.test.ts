@@ -3,7 +3,8 @@
 // when the session ends.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, configure, setSignedOutHandler, subscribe, urls } from "./api";
+import { api, configure, isAdmin, setMe, setSignedOutHandler, subscribe, urls } from "./api";
+import type { AppConfig } from "./types";
 import { inBrowser } from "./platform";
 
 function reply(status: number, body: unknown) {
@@ -46,7 +47,7 @@ describe("api in a browser", () => {
     vi.stubGlobal("fetch", vi.fn(() => reply(401, ended)));
     await expect(api.gallery({})).rejects.toThrow("Sign in");
     expect(signedOut).toHaveBeenCalledTimes(1);
-    await expect(api.login("wrong one")).rejects.toThrow();
+    await expect(api.login("", "wrong one")).rejects.toThrow();
     expect(signedOut).toHaveBeenCalledTimes(1);
   });
 
@@ -76,5 +77,24 @@ describe("api in a browser", () => {
     await vi.waitFor(() => expect(signedOut).toHaveBeenCalledTimes(1));
     expect((fetch as unknown as { mock: { calls: [string][] } }).mock.calls[1][0]).toBe("/api/v1/auth/session");
     stop();
+  });
+
+  it("keeps a user's own flags in this browser and refuses their settings changes", async () => {
+    configure("/api/v1", "");
+    setMe({ id: "u_ana", name: "ana", role: "user" });
+    expect(isAdmin()).toBe(false);
+    const stored = { outputDir: "/out", ui: { welcomeSeen: false } } as unknown as AppConfig;
+    const fetch = vi.fn(() => reply(200, stored));
+    vi.stubGlobal("fetch", fetch);
+    const cfg = await api.config();
+    await api.saveConfig({ ...cfg, ui: { ...(cfg.ui as object), welcomeSeen: true } });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(((await api.config()).ui as Record<string, unknown>).welcomeSeen).toBe(true);
+    await expect(api.saveConfig({ ...cfg, outputDir: "/elsewhere" })).rejects.toThrow();
+    expect(fetch.mock.calls.every((c) => ((c as unknown[])[1] as RequestInit | undefined)?.method !== "PUT")).toBe(true);
+    setMe({ id: "admin", name: "admin", role: "admin" });
+    expect(isAdmin()).toBe(true);
+    setMe(null);
+    localStorage.clear();
   });
 });

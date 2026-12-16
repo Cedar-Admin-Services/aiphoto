@@ -48,6 +48,37 @@ export function configure(baseUrl: string, tok: string) {
 
 export const isConfigured = () => base !== "";
 
+/** An account of this Kokon (crates/qls-core/src/users.rs). */
+export interface UserAccount {
+  id: string;
+  name: string;
+  role: "admin" | "user";
+  created_at?: string;
+}
+
+/** Browser: the account signed in; null in the desktop app, which acts as admin. */
+let me: UserAccount | null = null;
+export function setMe(user: UserAccount | null) {
+  me = user;
+}
+export const currentUser = () => me;
+/** Admins change settings and see every account's library; the desktop app is admin. */
+export const isAdmin = () => !inBrowser || me?.role === "admin";
+
+/** A user's own "seen" flags (welcome, tour, what's new): kept in this browser, as only admins
+ * save settings. */
+const uiKey = () => `kokon.ui.${me?.id ?? ""}`;
+function localUi(): Record<string, unknown> {
+  try {
+    return JSON.parse(localStorage.getItem(uiKey()) ?? "{}");
+  } catch {
+    return {};
+  }
+}
+/** The settings as last read from the service, to tell a user's own flags from a real change. */
+let serverConfig: AppConfig | null = null;
+const withoutUi = (c: AppConfig) => JSON.stringify({ ...c, ui: null });
+
 /** Browser: the session ended (new password, signed out elsewhere); the app asks to sign in again. */
 let onSignedOut = () => {};
 export function setSignedOutHandler(f: () => void) {
@@ -177,10 +208,21 @@ export const api = {
   clearMacBench: () => call<MacBenchState>("/mac-engine/bench", { method: "DELETE" }),
   installStatus: () => call<InstallStatus>("/setup/install"),
   cancelInstall: () => call<InstallStatus>("/setup/install/cancel", { method: "POST" }),
-  config: () => call<AppConfig>("/config"),
+  config: async () => {
+    const c = await call<AppConfig>("/config");
+    if (isAdmin()) return c;
+    serverConfig = c;
+    return { ...c, ui: { ...((c.ui ?? {}) as Record<string, unknown>), ...localUi() } };
+  },
   /** The prompt enhancer's built-in instructions. */
   enhancerDefaults: () => call<{ t2i: string; edit: string; compose: string; max_chars: number }>("/enhancer/defaults"),
-  saveConfig: (c: AppConfig) => call<{ saved: boolean; backend_restart_needed: boolean }>("/config", { method: "PUT", body: json(c) }),
+  saveConfig: async (c: AppConfig) => {
+    if (isAdmin()) return call<{ saved: boolean; backend_restart_needed: boolean }>("/config", { method: "PUT", body: json(c) });
+    // A user: their own flags stay in this browser; anything else is an admin's.
+    if (!serverConfig || withoutUi(c) !== withoutUi(serverConfig)) throw new ApiError({ code: "forbidden", message: t("users.adminOnly") }, 403);
+    localStorage.setItem(uiKey(), JSON.stringify(c.ui ?? {}));
+    return { saved: true, backend_restart_needed: false };
+  },
   startBackend: () => call<{ ready: boolean }>("/backend/start", { method: "POST" }),
   stopBackend: () => call<{ stopped: boolean }>("/backend/stop", { method: "POST" }),
   restartBackend: () => call<{ ready: boolean }>("/backend/restart", { method: "POST" }),
@@ -198,8 +240,10 @@ export const api = {
   importPath: (path: string) => call<InputRecord>(`/inputs/import${privateQuery()}`, { method: "POST", body: json({ path }) }),
   clearPrivate: () => call<{ cleared: number }>("/private/clear", { method: "POST" }),
   input: (id: string) => call<InputRecord>(`/inputs/${id}`),
-  gallery: (q: { q?: string; favorites?: boolean; limit?: number; offset?: number; sort?: string }) => {
+  /** `owner` (admins): one account's results, or "all" (the default) for everyone's. */
+  gallery: (q: { q?: string; favorites?: boolean; limit?: number; offset?: number; sort?: string; owner?: string }) => {
     const p = new URLSearchParams();
+    if (q.owner) p.set("owner", q.owner);
     if (q.q) p.set("q", q.q);
     if (q.favorites) p.set("favorites", "true");
     if (q.limit) p.set("limit", String(q.limit));
@@ -244,8 +288,17 @@ export const api = {
   /** This app's list from before 0.11 (browser storage), merged in once. */
   importProjects: (projects: ProjectData[]) => call<{ changed: number }>("/projects/import", { method: "POST", body: json({ projects }) }),
   /** Browser sign-in (see crates/qls-service/src/remote.rs). */
-  session: () => call<{ signed_in: boolean; password_set: boolean }>("/auth/session"),
-  login: (password: string) => call<{ signed_in: boolean }>("/auth/login", { method: "POST", body: json({ password }) }),
+  session: () => call<{ signed_in: boolean; password_set: boolean; user: UserAccount | null }>("/auth/session"),
+  /** `username` empty: the admin account. */
+  login: (username: string, password: string) =>
+    call<{ signed_in: boolean; user: UserAccount }>("/auth/login", { method: "POST", body: json({ username: username.trim() || undefined, password }) }),
+  /** Accounts (Settings → Users, admins only). */
+  users: () => call<{ users: UserAccount[]; min_password_chars: number }>("/users"),
+  addUser: (name: string, password: string, role: UserAccount["role"]) => call<UserAccount>("/users", { method: "POST", body: json({ name, password, role }) }),
+  updateUser: (id: string, patch: { password?: string; role?: UserAccount["role"] }) => call<UserAccount>(`/users/${encodeURIComponent(id)}`, { method: "PATCH", body: json(patch) }),
+  removeUser: (id: string) => call<{ deleted: string }>(`/users/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** The signed-in account's own new password; this browser stays signed in. */
+  changePassword: (current: string, password: string) => call<{ changed: boolean }>("/account/password", { method: "POST", body: json({ current, password }) }),
   logout: () => call<{ signed_in: boolean }>("/auth/logout", { method: "POST" }),
   /** Access from other devices (desktop app only). */
   remote: () => call<RemoteStatus>("/remote"),
@@ -301,6 +354,8 @@ export function subscribe(onEvent: (e: ServiceEvent) => void, onState?: (connect
       if (inBrowser)
         api.session().then(
           (s) => {
+            // Still signed in with a new role (an admin changed it): the page loads again with it.
+            if (s.signed_in && s.user && me && s.user.role !== me.role) location.reload();
             if (s.signed_in || closed) return;
             closed = true;
             window.clearTimeout(retry);

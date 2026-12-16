@@ -99,9 +99,22 @@ pub struct GenerationRecord {
     /// or a LUT of an imported image that was already AI-made stays marked as AI-made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_type: Option<String>,
+    /// The account that made it (`users.rs`); none: made before accounts, admin's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 impl GenerationRecord {
+    /// A built-in example (`examples.rs`): every account sees it, whoever installed it.
+    pub fn is_example(&self) -> bool {
+        self.id.starts_with("example-")
+    }
+
+    /// Whether `user` may see (and use) this result.
+    pub fn visible_to(&self, user: &crate::users::UserView) -> bool {
+        self.is_example() || user.can_see(self.owner.as_deref())
+    }
+
     /// AUTOMATIC1111-style "parameters" text understood by many image tools.
     pub fn parameters_text(&self) -> String {
         if self.mode == "lut" {
@@ -195,6 +208,9 @@ pub struct ListQuery {
     /// "recent" (default) or "oldest".
     #[serde(default)]
     pub sort: Option<String>,
+    /// Only what this account made (set by the service, never from the query): none lists all.
+    #[serde(skip)]
+    pub owner: Option<String>,
 }
 
 pub struct Store {
@@ -245,6 +261,11 @@ impl Store {
                 id TEXT PRIMARY KEY,
                 created_at TEXT NOT NULL,
                 record TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS input_owners (
+                id TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                PRIMARY KEY (id, owner)
              );",
         )
         .map_err(db_err)?;
@@ -257,13 +278,21 @@ impl Store {
         if !has_hidden {
             conn.execute_batch("ALTER TABLE generations ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;").map_err(db_err)?;
         }
+        // Accounts (users.rs): who made each result. None: before accounts, admin's.
+        let has_owner = conn
+            .prepare("SELECT 1 FROM pragma_table_info('generations') WHERE name = 'owner'")
+            .and_then(|mut st| st.exists([]))
+            .map_err(db_err)?;
+        if !has_owner {
+            conn.execute_batch("ALTER TABLE generations ADD COLUMN owner TEXT; CREATE INDEX IF NOT EXISTS gen_owner ON generations(owner);").map_err(db_err)?;
+        }
         conn.pragma_update(None, "user_version", 1).map_err(db_err)?;
         Ok(Self { conn: Mutex::new(conn), data_dir: data_dir.to_path_buf() })
     }
 
     /// Forgets every record (used for the temporary private-mode store).
     pub fn clear(&self) -> AppResult<()> {
-        self.conn.lock().unwrap().execute_batch("DELETE FROM generations; DELETE FROM inputs;").map_err(db_err)
+        self.conn.lock().unwrap().execute_batch("DELETE FROM generations; DELETE FROM inputs; DELETE FROM input_owners;").map_err(db_err)
     }
 
     pub fn thumb_path(&self, id: &str) -> PathBuf {
@@ -291,8 +320,8 @@ impl Store {
             .lock()
             .unwrap()
             .execute(
-                "INSERT OR REPLACE INTO generations (id, created_at, prompt, mode, favorite, file_path, record, hidden) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![r.id, r.created_at, r.prompt, r.mode, r.favorite as i32, r.file_path, json, r.hidden as i32],
+                "INSERT OR REPLACE INTO generations (id, created_at, prompt, mode, favorite, file_path, record, hidden, owner) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![r.id, r.created_at, r.prompt, r.mode, r.favorite as i32, r.file_path, json, r.hidden as i32, r.owner],
             )
             .map_err(db_err)?;
         Ok(())
@@ -344,16 +373,17 @@ impl Store {
             let esc = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
             format!("%{esc}%")
         });
-        let where_ = "WHERE (?1 IS NULL OR prompt LIKE ?1 ESCAPE '\\' OR mode LIKE ?1 ESCAPE '\\') AND (?2 = 0 OR favorite = 1) AND hidden = 0";
+        let where_ = "WHERE (?1 IS NULL OR prompt LIKE ?1 ESCAPE '\\' OR mode LIKE ?1 ESCAPE '\\') AND (?2 = 0 OR favorite = 1) AND hidden = 0 \
+                      AND (?5 IS NULL OR COALESCE(owner, 'admin') = ?5)";
         let conn = self.conn.lock().unwrap();
         let total: i64 = conn
-            .query_row(&format!("SELECT COUNT(*) FROM generations {where_}"), params![pattern, q.favorites as i32], |r| r.get(0))
+            .query_row(&format!("SELECT COUNT(*) FROM generations {where_}"), params![pattern, q.favorites as i32, None::<i64>, None::<i64>, q.owner], |r| r.get(0))
             .map_err(db_err)?;
         let mut stmt = conn
             .prepare(&format!("SELECT record, favorite FROM generations {where_} ORDER BY created_at {order}, id {order} LIMIT ?3 OFFSET ?4"))
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(params![pattern, q.favorites as i32, limit, offset], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))
+            .query_map(params![pattern, q.favorites as i32, limit, offset, q.owner], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))
             .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
@@ -402,15 +432,23 @@ impl Store {
 
     // ---- inputs -----------------------------------------------------------------------
 
-    /// Stores input bytes content-addressed (deduplicated). Original bytes are kept so
-    /// EXIF/ICC survive for reopening.
+    /// Stores input bytes content-addressed (deduplicated), with no owner recorded (admin's).
     pub fn put_input(&self, bytes: &[u8], original_name: Option<&str>, original_path: Option<&str>) -> AppResult<InputRecord> {
+        self.put_input_for(bytes, original_name, original_path, None)
+    }
+
+    /// Stores input bytes content-addressed (deduplicated) for account `owner`. Original bytes
+    /// are kept so EXIF/ICC survive for reopening. The same bytes from two accounts are one
+    /// input with both as owners.
+    pub fn put_input_for(&self, bytes: &[u8], original_name: Option<&str>, original_path: Option<&str>, owner: Option<&str>) -> AppResult<InputRecord> {
         let img = crate::imaging::decode_image(bytes)?;
         let hash = hex::encode(Sha256::digest(bytes));
         let id = hash[..24].to_string();
+        let own = |id: &str| self.add_input_owner(id, owner);
         if let Ok(existing) = self.get_input(&id)
             && Path::new(&existing.path).is_file()
         {
+            own(&id)?;
             return Ok(existing);
         }
         let ext = match img.format {
@@ -446,7 +484,79 @@ impl Store {
             .unwrap()
             .execute("INSERT OR REPLACE INTO inputs (id, created_at, record) VALUES (?1,?2,?3)", params![id, rec.created_at, json])
             .map_err(db_err)?;
+        own(&id)?;
         Ok(rec)
+    }
+
+    /// Records account `owner` as one of input `id`'s owners (admin is never recorded).
+    pub fn add_input_owner(&self, id: &str, owner: Option<&str>) -> AppResult<()> {
+        if let Some(o) = owner.filter(|o| *o != crate::users::ADMIN_ID) {
+            self.conn.lock().unwrap().execute("INSERT OR IGNORE INTO input_owners (id, owner) VALUES (?1, ?2)", params![id, o]).map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Whether account `user` (not an admin: they see every input) uploaded or used input `id`.
+    /// Inputs from before accounts have no owner and are admin's.
+    pub fn input_owned_by(&self, id: &str, user: &str) -> AppResult<bool> {
+        if user == crate::users::ADMIN_ID {
+            return Ok(true);
+        }
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT 1 FROM input_owners WHERE id = ?1 AND owner = ?2", params![id, user], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+            .map_err(db_err)
+    }
+
+    /// Forgets the records of account `owner` and deletes their files (private mode ending for
+    /// one account): its results, and its inputs no one else uses. Returns the results removed.
+    pub fn clear_owner(&self, owner: &str, output_root: &Path) -> AppResult<usize> {
+        let ids: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut st = conn.prepare("SELECT id FROM generations WHERE COALESCE(owner, 'admin') = ?1").map_err(db_err)?;
+            st.query_map([owner], |r| r.get(0)).map_err(db_err)?.collect::<Result<_, _>>().map_err(db_err)?
+        };
+        for id in &ids {
+            let _ = self.delete_generation(id, output_root);
+        }
+        let gone: Vec<(String, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let ids_of = |sql: &str| -> AppResult<Vec<String>> {
+                let mut st = conn.prepare(sql).map_err(db_err)?;
+                st.query_map([owner], |r| r.get(0)).map_err(db_err)?.collect::<Result<_, _>>().map_err(db_err)
+            };
+            // Admin's inputs are the ones with no owner recorded; another account's, its rows.
+            let candidates = if owner == crate::users::ADMIN_ID {
+                ids_of("SELECT id FROM inputs WHERE id NOT IN (SELECT id FROM input_owners) AND ?1 = ?1")?
+            } else {
+                let c = ids_of("SELECT id FROM input_owners WHERE owner = ?1")?;
+                conn.execute("DELETE FROM input_owners WHERE owner = ?1", [owner]).map_err(db_err)?;
+                c
+            };
+            let mut out = Vec::new();
+            for id in candidates {
+                let still_used: bool = conn.query_row("SELECT 1 FROM input_owners WHERE id = ?1", [&id], |_| Ok(())).optional().map_err(db_err)?.is_some();
+                let rec: Option<String> = conn.query_row("SELECT record FROM inputs WHERE id = ?1", [&id], |r| r.get(0)).optional().map_err(db_err)?;
+                if let (false, Some(json)) = (still_used, rec) {
+                    out.push((id, json));
+                }
+            }
+            out
+        };
+        for (id, json) in gone {
+            // Kept while another account still uses the same image.
+            self.conn.lock().unwrap().execute("DELETE FROM inputs WHERE id = ?1", [&id]).map_err(db_err)?;
+            if let Ok(rec) = serde_json::from_str::<InputRecord>(&json) {
+                let _ = std::fs::remove_file(&rec.path);
+            }
+            for p in [self.input_thumb_path(&id), self.input_display_path(&id), self.input_preview_path(&id).with_extension("preview.jpg"), self.input_preview_path(&id).with_extension("preview.png")] {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        Ok(ids.len())
     }
 
     pub fn get_input(&self, id: &str) -> AppResult<InputRecord> {
@@ -569,7 +679,66 @@ mod tests {
             pipeline: None,
             hidden: false,
             source_type: None,
+            owner: None,
         }
+    }
+
+    #[test]
+    fn each_account_lists_its_own_results_and_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let mut a = rec("a", "admin's", "2026-01-01T00:00:00Z");
+        a.owner = None;
+        let mut b = rec("b", "ana's", "2026-01-02T00:00:00Z");
+        b.owner = Some("u_ana".into());
+        s.insert_generation(&a).unwrap();
+        s.insert_generation(&b).unwrap();
+        let ids = |owner: Option<&str>| -> Vec<String> {
+            s.list_generations(&ListQuery { owner: owner.map(str::to_owned), ..Default::default() }).unwrap().0.into_iter().map(|g| g.id).collect()
+        };
+        assert_eq!(ids(Some("u_ana")), ["b"]);
+        assert_eq!(ids(Some("admin")), ["a"], "no owner recorded: admin's");
+        assert_eq!(ids(None).len(), 2, "an admin lists everyone's");
+        assert_eq!(s.get_generation("b").unwrap().owner.as_deref(), Some("u_ana"));
+
+        let png = crate::imaging::encode_png(&image::RgbaImage::new(4, 4), &[], None, true).unwrap();
+        let inp = s.put_input_for(&png, None, None, Some("u_ana")).unwrap();
+        assert!(s.input_owned_by(&inp.id, "u_ana").unwrap());
+        assert!(!s.input_owned_by(&inp.id, "u_bob").unwrap());
+        s.put_input_for(&png, None, None, Some("u_bob")).unwrap();
+        assert!(s.input_owned_by(&inp.id, "u_bob").unwrap(), "the same image from two accounts is both's");
+        assert!(s.input_owned_by(&inp.id, "admin").unwrap());
+    }
+
+    #[test]
+    fn clearing_one_account_keeps_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        for (id, owner) in [("a", None), ("b", Some("u_ana")), ("c", Some("u_bob"))] {
+            let mut r = rec(id, id, "2026-01-01T00:00:00Z");
+            r.owner = owner.map(str::to_owned);
+            r.file_path = out.join(format!("{id}.png")).to_string_lossy().into_owned();
+            std::fs::write(&r.file_path, b"x").unwrap();
+            s.insert_generation(&r).unwrap();
+        }
+        let img = |v: u8| crate::imaging::encode_png(&image::RgbaImage::from_pixel(2, 2, image::Rgba([v, 0, 0, 255])), &[], None, true).unwrap();
+        let shared = s.put_input_for(&img(1), None, None, Some("u_ana")).unwrap();
+        s.put_input_for(&img(1), None, None, Some("u_bob")).unwrap();
+        let anas = s.put_input_for(&img(2), None, None, Some("u_ana")).unwrap();
+        let admins = s.put_input_for(&img(3), None, None, None).unwrap();
+
+        assert_eq!(s.clear_owner("u_ana", &out).unwrap(), 1);
+        assert!(s.get_generation("b").is_err() && !out.join("b.png").exists());
+        assert!(s.get_generation("a").is_ok() && s.get_generation("c").is_ok());
+        assert!(s.get_input(&anas.id).is_err() && !Path::new(&anas.path).exists());
+        assert!(s.get_input(&shared.id).is_ok(), "bob still uses it");
+        assert!(s.get_input(&admins.id).is_ok());
+
+        assert_eq!(s.clear_owner("admin", &out).unwrap(), 1);
+        assert!(s.get_generation("a").is_err() && s.get_generation("c").is_ok());
+        assert!(s.get_input(&admins.id).is_err() && s.get_input(&shared.id).is_ok());
     }
 
     #[test]
