@@ -79,10 +79,30 @@ pub enum InpaintAction {
 static REMOVE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*(?:please\s+)?(?:remove|erase|delete|get rid of|take out|clear away|clean up)\b\s*").unwrap());
 
+/// A prompt that starts by asking for a replacement or an addition.
+static REPLACE_VERB_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:please\s+)?(?:replace|swap|substitute|exchange)\b").unwrap());
+static ADD_VERB_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(?:please\s+)?(?:add|put|place|insert)\b").unwrap());
+
 impl InpaintAction {
-    /// The action actually run: an Edit whose prompt asks to remove something is a Remove.
+    /// The action actually run: an Edit whose prompt asks to remove something is a Remove, and a
+    /// Remove (the brush's default) whose prompt starts with "Replace…" or "Add…" is that action.
+    /// Before, "Replace the marked bottle with the one from image 2" left as Remove ran the removal's
+    /// instruction ("the background that would be behind it, no trace") with a larger, blurred area.
     pub fn resolve(self, prompt: &str) -> Self {
-        if self == Self::Edit && REMOVE_RE.is_match(prompt) { Self::Remove } else { self }
+        match self {
+            Self::Edit if REMOVE_RE.is_match(prompt) => Self::Remove,
+            Self::Remove if REPLACE_VERB_RE.is_match(prompt) => Self::Replace,
+            Self::Remove if ADD_VERB_RE.is_match(prompt) => Self::Add,
+            _ => self,
+        }
+    }
+
+    /// With images 2, 3… the new thing is shown, not described: a Replace then keeps the area
+    /// visible, as an Edit, so the model swaps the object where it is (a bottle stays in the hand
+    /// holding it). Blurred first, the hand was redrawn as a fist beside the new bottle (2026-12-16,
+    /// RTX 5080, Fast, same seed: Remove and Replace lost the grip, Edit kept it).
+    pub fn with_references(self, extra_images: usize) -> Self {
+        if self == Self::Replace && extra_images > 0 { Self::Edit } else { self }
     }
 
     /// The prompt without the action's own verb ("Remove the girl" → "the girl").
@@ -951,7 +971,7 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
         return Err(AppError::invalid("Prompt+ does not write prompts for upscales."));
     }
     // Marks: the prompt names things by colour, never an action of its own (a Remove would blur the marks away).
-    let inpaint_action = (mode == ResolvedMode::Inpaint).then(|| if marks { InpaintAction::Edit } else { req.inpaint_action.resolve(&req.prompt) });
+    let inpaint_action = (mode == ResolvedMode::Inpaint).then(|| if marks { InpaintAction::Edit } else { req.inpaint_action.resolve(&req.prompt).with_references(inputs.image_sizes.len().saturating_sub(1)) });
     if req.read_scene.is_some() && (mode != ResolvedMode::Edit || inputs.image_sizes.len() != 1) {
         return Err(AppError::invalid("The scene is read from one image, as an edit."));
     }
@@ -2157,5 +2177,32 @@ mod tests {
         assert_eq!(r.mode, Mode::Upscale);
         assert_eq!(r.upscale.unwrap().method, UpscaleMethod::Quick);
         assert_eq!(r.upscale.unwrap().width, Some(3840));
+    }
+
+    #[test]
+    fn the_brush_action_follows_the_prompt_and_the_other_images() {
+        let action = |chosen: InpaintAction, prompt: &str, images: &[(u32, u32)]| {
+            let mut r = req(prompt);
+            r.mask = Some("input:m".into());
+            r.inpaint_action = chosen;
+            let i = PlanInputs { mask: Some((Size::new(900, 700), Some(Rect::new(400, 300, 80, 60)), 0.01)), ..inputs(images) };
+            plan(&r, &i, &rec()).unwrap().inpaint_action.unwrap()
+        };
+        let one = [(900, 700)];
+        let two = [(900, 700), (400, 800)];
+        use InpaintAction::*;
+        // Remove is the brush's default: a prompt starting with another verb says what was meant.
+        assert_eq!(action(Remove, "Replace the bottle with a can", &one), Replace);
+        assert_eq!(action(Remove, "please swap the bottle for a can", &one), Replace);
+        assert_eq!(action(Remove, "Add a red hat", &one), Add);
+        assert_eq!(action(Remove, "", &one), Remove);
+        assert_eq!(action(Remove, "the bottle", &one), Remove);
+        assert_eq!(action(Remove, "Remove the bottle and the replacement label", &one), Remove);
+        assert_eq!(action(Edit, "remove the bottle", &one), Remove);
+        // The new thing shown in image 2: swapped where it is, the area kept visible (no blur).
+        assert_eq!(action(Remove, "Replace the red-marked bottle with the bottle from image 2", &two), Edit);
+        assert_eq!(action(Replace, "the bottle from image 2", &two), Edit);
+        assert_eq!(action(Replace, "a can", &one), Replace);
+        assert_eq!(action(Remove, "", &two), Remove, "a removal stays one");
     }
 }
