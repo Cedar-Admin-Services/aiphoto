@@ -66,7 +66,8 @@ pub struct EnhancerView {
 
 pub enum EnhancerKind {
     /// The untouched region with the area highlighted in `color` (named in the model's instruction).
-    Area { action: InpaintAction, color: String },
+    /// `guide`: the highlighted copy's number among the model's images.
+    Area { action: InpaintAction, color: String, guide: usize },
     /// The canvas with the new areas empty; `sides`: "left and top".
     Expand { sides: String },
 }
@@ -75,7 +76,7 @@ impl EnhancerView {
     /// The image model's prompt with Prompt+'s text in place of the user's words.
     pub fn prompt(&self, plan: &Plan, text: &str) -> String {
         match &self.kind {
-            EnhancerKind::Area { action, color } => written_inpaint_prompt(*action, text, color),
+            EnhancerKind::Area { action, color, guide } => written_inpaint_prompt(*action, text, color, *guide),
             EnhancerKind::Expand { .. } => effective_prompt(plan, text),
         }
     }
@@ -185,8 +186,9 @@ pub fn wants_transparency(prompt: &str) -> bool {
 /// `<image2>` the same region with the area marked in `color`. The wording follows the
 /// official Qwen-Image 2.1 edit prompt guide (refer to images as `<imageN>`; for removals,
 /// describe what fills the exposed area).
-pub fn inpaint_prompt(action: InpaintAction, prompt: &str, color: &str) -> String {
-    let area = format!("the area marked in {color} in <image2>");
+/// `guide`: the guide's number among the model's images (2, or after the user's images 2, 3…).
+pub fn inpaint_prompt(action: InpaintAction, prompt: &str, color: &str, guide: usize) -> String {
+    let area = format!("the area marked in {color} in <image{guide}>");
     let keep = "Keep everything outside the marked area exactly as it is.";
     let what = action.subject(prompt);
     match action {
@@ -212,8 +214,8 @@ pub fn inpaint_prompt(action: InpaintAction, prompt: &str, color: &str) -> Strin
 /// seen there instead), so it is sent as it is, in the same frame as [`inpaint_prompt`]. Putting
 /// only the object's name in "blurred out to remove …" made Qwen paint it again (2026-11-04,
 /// a basket of fruit came back on both tries).
-pub fn written_inpaint_prompt(action: InpaintAction, text: &str, color: &str) -> String {
-    let area = format!("the area marked in {color} in <image2>");
+pub fn written_inpaint_prompt(action: InpaintAction, text: &str, color: &str, guide: usize) -> String {
+    let area = format!("the area marked in {color} in <image{guide}>");
     let keep = "Keep everything outside the marked area exactly as it is.";
     let text = text.trim();
     match action {
@@ -348,7 +350,9 @@ pub fn prepare(plan: &Plan, prompt: &str, seed: i64, images: &[LoadedImage], mas
             }
         }
         ResolvedMode::Inpaint => {
-            need_images(1)?;
+            // Images 2, 3… (planned right after image 1, in the user's order) and the guide (after them).
+            let extras: Vec<&crate::planner::RefPlan> = plan.references.iter().filter(|r| r.index > 0).collect();
+            need_images(1 + extras.len())?;
             let src = &images[0].pixels;
             let src_size = Size::new(src.width(), src.height());
             let user_mask = mask.ok_or_else(|| AppError::invalid("A mask is required for inpainting."))?;
@@ -401,19 +405,21 @@ pub fn prepare(plan: &Plan, prompt: &str, seed: i64, images: &[LoadedImage], mas
             } else {
                 content.clone()
             };
+            // The guide's place among the model's images: <image2> with no other images.
+            let guide_no = 2 + extras.len();
             // Image 2 (guide): the area marked in a color named in the prompt. The model gets
             // no mask otherwise; the latent mask only discards changes outside it.
             let guide = if plan.marks {
                 None
             } else {
-                let gc = plan.references.get(1).map(|r| r.canvas).ok_or_else(|| AppError::internal("missing inpaint guide plan"))?;
+                let gc = plan.references.iter().skip(1).find(|r| r.index == 0).map(|r| r.canvas).ok_or_else(|| AppError::internal("missing inpaint guide plan"))?;
                 let (color_name, color) = imaging::pick_highlight(&content, &m_content);
                 let guide_mask = imaging::resize_mask(&m_work, gc.content.width, gc.content.height);
                 let guide = imaging::highlight(&imaging::resize(&image1, gc.content.width, gc.content.height), &guide_mask, color);
                 // Prompt+ sees the region as it is, the area only outlined: image 1 is blurred there
                 // for Remove and Replace, and a tint over it was read as a thing of its own.
                 let view = imaging::outline(&imaging::resize(&content, gc.content.width, gc.content.height), &guide_mask, color);
-                enhancer = Some(EnhancerView { image: png_b64(&for_enhancer(&view))?, kind: EnhancerKind::Area { action, color: color_name.to_string() } });
+                enhancer = Some(EnhancerView { image: png_b64(&for_enhancer(&view))?, kind: EnhancerKind::Area { action, color: color_name.to_string(), guide: guide_no } });
                 Some((imaging::pad_edge(&guide, gc.canvas, gc.content_offset), color_name))
             };
             drop(content);
@@ -422,6 +428,9 @@ pub fn prepare(plan: &Plan, prompt: &str, seed: i64, images: &[LoadedImage], mas
             req.init_image = Some(image1_b64.clone());
             let same = rc.canvas == wc.canvas && rc.content == wc.content && rc.content_offset == wc.content_offset;
             req.ref_images.push(if same { image1_b64 } else { png_b64(&imaging::pad_edge(&imaging::resize(&image1, rc.content.width, rc.content.height), rc.canvas, rc.content_offset))? });
+            for r in &extras {
+                req.ref_images.push(png_b64(&to_canvas(&images[r.index].pixels, &r.canvas))?);
+            }
             if let Some((g, _)) = &guide {
                 req.ref_images.push(png_b64(g)?);
             }
@@ -431,8 +440,8 @@ pub fn prepare(plan: &Plan, prompt: &str, seed: i64, images: &[LoadedImage], mas
                 req.ref_image_args = Some("resize_before_vae=false".into());
             }
             req.prompt = match &guide {
-                Some((_, color_name)) if opts.written => written_inpaint_prompt(action, prompt, color_name),
-                Some((_, color_name)) => inpaint_prompt(action, prompt, color_name),
+                Some((_, color_name)) if opts.written => written_inpaint_prompt(action, prompt, color_name, guide_no),
+                Some((_, color_name)) => inpaint_prompt(action, prompt, color_name, guide_no),
                 None => effective_prompt(plan, prompt),
             };
             req.mask_image = Some(gray_png_b64(&m_canvas)?);
@@ -1140,6 +1149,43 @@ mod tests {
     }
 
     #[test]
+    fn inpaint_sends_the_other_images_as_image_2_and_after() {
+        // "Replace the marked bottle with the bottle from image 2": image 2 must reach the model as
+        // <image2>. Before, a painted area dropped it and <image2> was the guide (a copy of image 1).
+        let (img, m, _) = inpaint_job("x", InpaintAction::Replace);
+        let mut bottle = photo(400, 800);
+        for p in bottle.pixels.pixels_mut() {
+            *p = Rgba([0, 200, 0, 255]);
+        }
+        let mut r = req("Replace the marked bottle with the clear plastic bottle from image 2");
+        r.mask = Some("input:m".into());
+        r.inpaint_action = InpaintAction::Replace;
+        let inputs = PlanInputs {
+            image_sizes: vec![img.size(), bottle.size()],
+            mask: Some((Size::new(900, 700), imaging::mask_bbox(&m, 127), imaging::mask_coverage(&m, 127))),
+            vram_total_mib: Some(16303),
+            ..Default::default()
+        };
+        let p = plan(&r, &inputs, &RecommendedSettings::default()).unwrap();
+        assert_eq!(p.references.iter().map(|r| r.index).collect::<Vec<_>>(), vec![0, 1, 0], "region, image 2, guide");
+        let j = prepare(&p, &r.prompt, 1, &[img, bottle], Some(&m), &BackendOptions::default()).unwrap();
+        assert_eq!(j.request.ref_images.len(), 3, "region + image 2 + guide");
+        assert_eq!(j.request.init_image.as_ref(), Some(&j.request.ref_images[0]));
+        // <image2> is the user's image 2 (all green, tall), not a copy of image 1.
+        let i2 = decode(&j.request.ref_images[1]);
+        assert!(i2.height() > i2.width(), "image 2 keeps its shape: {:?}", i2.dimensions());
+        let c = i2.get_pixel(i2.width() / 2, i2.height() / 2);
+        assert_eq!((c[0], c[1], c[2]), (0, 200, 0));
+        // The guide is now <image3>, and the user's "image 2" is left as they wrote it.
+        assert!(j.request.prompt.contains("in <image3>") && !j.request.prompt.contains("<image2>"), "{}", j.request.prompt);
+        assert!(j.request.prompt.contains("bottle from image 2"), "{}", j.request.prompt);
+        let marked = decode(&j.request.ref_images[2]).pixels().filter(|p| p[0] == 255 && p[1] == 0 && p[2] == 0).count();
+        assert!(marked > 0, "the guide is last");
+        let Some(EnhancerView { kind: EnhancerKind::Area { guide, .. }, .. }) = &j.enhancer else { panic!("no area view") };
+        assert_eq!(*guide, 3, "Prompt+'s text names the same guide");
+    }
+
+    #[test]
     fn large_inpaints_give_the_model_a_1mp_image_1() {
         let mut img = photo(3000, 2000);
         let mut m = GrayImage::new(3000, 2000);
@@ -1248,7 +1294,7 @@ mod tests {
     fn prompt_plus_sees_the_area_unblurred_and_its_text_goes_in_kokons_instruction() {
         let (_, _, j) = inpaint_job("", InpaintAction::Remove);
         let v = j.enhancer.as_ref().expect("an area has a Prompt+ view");
-        let EnhancerKind::Area { action, color } = &v.kind else { panic!("not an area") };
+        let EnhancerKind::Area { action, color, .. } = &v.kind else { panic!("not an area") };
         assert_eq!(*action, InpaintAction::Remove);
         assert_ne!(v.image, j.request.ref_images[0], "not the blurred image 1");
         // Expand: Prompt+ sees the canvas, and Kokon's outpaint instruction goes in front of its text.

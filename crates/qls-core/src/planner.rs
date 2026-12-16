@@ -1154,7 +1154,12 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
             let guide_share = if marks { 0.0 } else { INPAINT_GUIDE_AREA };
             let wanted = tier_area.unwrap_or(src.area());
             let image1_share = if wanted > ref_cap.saturating_add(ref_cap / 10) { ref_cap as f64 / wanted as f64 } else { 1.0 };
-            let area = cap_for_refs(wanted, image1_share + guide_share, &mut notes);
+            // Images 2, 3…: what the prompt brings into the area ("the bottle from image 2"), each
+            // sized as in edits. Before, a painted area dropped them and <image2> was the guide, so
+            // "image 2" pointed the model at image 1 (a bottle of image 1 came back, 2026-12-16).
+            let extras = &inputs.image_sizes[1..];
+            let extras_share: f64 = extras.iter().map(|s| s.area().min(ref_cap).min(wanted) as f64 / wanted.max(1) as f64).sum();
+            let area = cap_for_refs(wanted, image1_share + guide_share + extras_share, &mut notes);
             // At least the working size of context around the mask, so the model sees the scene.
             let min_ctx = (area as f64).sqrt() as u32;
             let region = geometry::inpaint_region(src, bbox, min_ctx, 0.55);
@@ -1169,6 +1174,11 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
             // The image being painted stays at the working size; only the model's view of it shrinks.
             let image1 = if working.canvas.area() <= ref_cap.saturating_add(ref_cap / 10) { working } else { ref_canvas(region.size(), ref_cap, rec) };
             references.push(RefPlan { index: 0, source: region.size(), canvas: image1 });
+            // In the user's order, so <image2> is their image 2; the guide comes after them.
+            let extra_area = ref_cap.min(working.canvas.area());
+            for (i, s) in extras.iter().enumerate() {
+                references.push(RefPlan { index: i + 1, source: *s, canvas: ref_canvas(*s, extra_area, rec) });
+            }
             if !marks {
                 let guide_area = (working.canvas.area() as f64 * INPAINT_GUIDE_AREA) as u64;
                 references.push(RefPlan { index: 0, source: region.size(), canvas: ref_canvas(region.size(), guide_area, rec) });

@@ -1381,7 +1381,7 @@ impl Engine {
                 // and Kokon's instruction is kept round it.
                 if let Some(v) = &view {
                     let req = match &v.kind {
-                        pipeline::EnhancerKind::Area { action, color } => enhancer::area_request(*action, color, &request.prompt, v.image.clone(), seed),
+                        pipeline::EnhancerKind::Area { action, color, .. } => enhancer::area_request(*action, color, &request.prompt, v.image.clone(), seed),
                         pipeline::EnhancerKind::Expand { sides } => enhancer::expand_request(sides, &request.prompt, v.image.clone(), seed),
                     };
                     enhanced = self.enhance_prompt(id, &client, &caps, &cfg, plan.mode, &request.prompt, &[], seed, Some(req), request.enhance_detail).await?;
