@@ -37,15 +37,180 @@ export function fromLogits(logits: ArrayLike<number>): Mask {
   return out;
 }
 
-/** How far a click's selection reaches past SAM's own edge, as a share of the long side: two cells
- * of SAM's 256² low-res mask, about its uncertainty at an edge (its threshold at 0 keeps to the
- * inside, which left a rim of the object out). The whole object is then inside: an inpaint repaints
- * a little around it, the layers lab's split snaps the edge back to the photo (`refineEdges`). */
-export const SAM_GROW = 2 / 256;
+/** How far a click's selection reaches past SAM's own edge, as a share of the long side: one cell
+ * of SAM's 256² low-res mask (its threshold at 0 keeps a little to the inside, which left a rim of
+ * the object out), round. It was two cells and square: ~23 px into a hand holding the object, in
+ * blocks, on a 2899×2560 photo (2026-12-16). An inpaint also blends a margin of its own around the
+ * mask (pipeline.rs), and the layers lab's split snaps the edge to the photo (`refineEdges`). */
+export const SAM_GROW = 1 / 256;
 
-/** A SAM output (logits at `w`×`h`) as the selection a click makes: grown by `SAM_GROW`. */
-export function samSelection(logits: ArrayLike<number>, w: number, h: number): Mask {
-  return dilate(fromLogits(logits), w, h, Math.max(1, Math.round(Math.max(w, h) * SAM_GROW)));
+/** Pieces smaller than this share of the largest are dropped from a click's selection: SAM's output
+ * near a hand came in up to 56 pieces, specks on the nails and knuckles (same photo). An object a
+ * finger cuts in two keeps both halves. */
+export const SAM_SPECK = 0.05;
+
+/** A SAM output (logits at `w`×`h`) as the selection a click at `at` (same scale) makes: specks
+ * dropped (`SAM_SPECK`), enlarged to `size` when given, grown by `SAM_GROW`. */
+export function samSelection(
+  logits: ArrayLike<number>,
+  w: number,
+  h: number,
+  at?: { x: number; y: number },
+  size: { w: number; h: number } = { w, h },
+): Mask {
+  const keep = dropSpecks(fromLogits(logits), w, h, at);
+  // A dropped speck's logits go below 0 so enlarging doesn't bring it back.
+  const l = new Float32Array(logits.length);
+  for (let i = 0; i < l.length; i++) {
+    const v = logits[i];
+    l[i] = v > 0 && !keep[i] ? -1 : v;
+  }
+  const big = size.w === w && size.h === h ? l : resizeLogits(l, w, h, size.w, size.h);
+  return growRound(fromLogits(big), size.w, size.h, Math.max(1, Math.round(Math.max(size.w, size.h) * SAM_GROW)));
+}
+
+/** 4-connected pieces of the pixels where `(m[i] !== 0) === on`: a label per pixel (0: not one of
+ * them), each piece's size (index = label) and whether it touches the image's border. */
+function pieces(m: Mask, w: number, on: boolean) {
+  const label = new Int32Array(m.length);
+  const sizes = [0];
+  const border = [false];
+  const stack = new Int32Array(m.length);
+  const is = (i: number) => (m[i] !== 0) === on && !label[i];
+  for (let s = 0; s < m.length; s++) {
+    if (!is(s)) continue;
+    const id = sizes.length;
+    let top = 0;
+    let n = 0;
+    let edge = false;
+    stack[top++] = s;
+    label[s] = id;
+    while (top) {
+      const i = stack[--top];
+      n++;
+      const x = i % w;
+      if (x === 0 || x === w - 1 || i < w || i >= m.length - w) edge = true;
+      if (x > 0 && is(i - 1)) (label[i - 1] = id), (stack[top++] = i - 1);
+      if (x < w - 1 && is(i + 1)) (label[i + 1] = id), (stack[top++] = i + 1);
+      if (i >= w && is(i - w)) (label[i - w] = id), (stack[top++] = i - w);
+      if (i + w < m.length && is(i + w)) (label[i + w] = id), (stack[top++] = i + w);
+    }
+    sizes.push(n);
+    border.push(edge);
+  }
+  return { label, sizes, border };
+}
+
+/** `m` without its specks and its pinholes: the piece under `at` stays, and every piece at least
+ * `SAM_SPECK` of the largest; a hole smaller than that is filled (the square grow used to hide them). */
+export function dropSpecks(m: Mask, w: number, h: number, at?: { x: number; y: number }): Mask {
+  const { label, sizes } = pieces(m, w, true);
+  if (sizes.length <= 1) return m.slice();
+  const min = Math.max(...sizes) * SAM_SPECK;
+  const keep = sizes.map((n) => n >= min);
+  if (at) {
+    const x = Math.min(w - 1, Math.max(0, Math.round(at.x)));
+    const y = Math.min(h - 1, Math.max(0, Math.round(at.y)));
+    keep[label[y * w + x]] = true;
+  }
+  keep[0] = false;
+  const out = new Uint8Array(m.length);
+  for (let i = 0; i < out.length; i++) if (keep[label[i]]) out[i] = 255;
+  const holes = pieces(out, w, false);
+  const fill = holes.sizes.map((n, id) => id > 0 && !holes.border[id] && n < min);
+  for (let i = 0; i < out.length; i++) if (fill[holes.label[i]]) out[i] = 255;
+  return out;
+}
+
+/** Grows a mask by a disc of radius `r` px: on where an "on" pixel is within `r` (exact Euclidean
+ * distance, Felzenszwalb-Huttenlocher, O(1) per pixel). A square left blocks at corners and specks. */
+export function growRound(m: Mask, w: number, h: number, r: number): Mask {
+  if (r <= 0) return m.slice();
+  // Only the box around the mask, `r` wider, can change: the rest stays off.
+  let x0 = w;
+  let y0 = h;
+  let x1 = -1;
+  let y1 = -1;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++)
+      if (m[row + x]) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        y1 = y;
+      }
+  }
+  const out = new Uint8Array(m.length);
+  if (x1 < 0) return out;
+  x0 = Math.max(0, x0 - r);
+  y0 = Math.max(0, y0 - r);
+  x1 = Math.min(w - 1, x1 + r);
+  y1 = Math.min(h - 1, y1 + r);
+  const cw = x1 - x0 + 1;
+  const ch = y1 - y0 + 1;
+  const crop = new Uint8Array(cw * ch);
+  for (let y = 0; y < ch; y++) crop.set(m.subarray((y0 + y) * w + x0, (y0 + y) * w + x0 + cw), y * cw);
+  const g = growRoundAll(crop, cw, ch, r);
+  for (let y = 0; y < ch; y++) out.set(g.subarray(y * cw, (y + 1) * cw), (y0 + y) * w + x0);
+  return out;
+}
+
+function growRoundAll(m: Mask, w: number, h: number, r: number): Mask {
+  const INF = 1e20;
+  const d = new Float32Array(m.length);
+  for (let i = 0; i < m.length; i++) d[i] = m[i] ? 0 : INF;
+  const n = Math.max(w, h);
+  const f = new Float64Array(n);
+  const out1 = new Float64Array(n);
+  const v = new Int32Array(n);
+  const z = new Float64Array(n + 1);
+  // Squared distance along one line (lower envelope of parabolas).
+  const line = (len: number) => {
+    let k = 0;
+    v[0] = 0;
+    z[0] = -INF;
+    z[1] = INF;
+    for (let q = 1; q < len; q++) {
+      if (f[q] >= INF) continue;
+      if (f[v[k]] >= INF) {
+        v[k] = q;
+        continue;
+      }
+      let sp = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      while (k > 0 && sp <= z[k]) {
+        k--;
+        sp = (f[q] + q * q - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      }
+      k++;
+      v[k] = q;
+      z[k] = sp;
+      z[k + 1] = INF;
+    }
+    if (f[v[0]] >= INF) {
+      for (let q = 0; q < len; q++) out1[q] = INF;
+      return;
+    }
+    k = 0;
+    for (let q = 0; q < len; q++) {
+      while (z[k + 1] < q) k++;
+      out1[q] = (q - v[k]) * (q - v[k]) + f[v[k]];
+    }
+  };
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) f[y] = d[y * w + x];
+    line(h);
+    for (let y = 0; y < h; y++) d[y * w + x] = out1[y];
+  }
+  const out = new Uint8Array(m.length);
+  const r2 = r * r;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) f[x] = d[row + x];
+    line(w);
+    for (let x = 0; x < w; x++) out[row + x] = out1[x] <= r2 ? 255 : 0;
+  }
+  return out;
 }
 
 /** SAM logits at `w`×`h` resized to `W`×`H` (bilinear, pixel centres aligned), as SAM's decoder

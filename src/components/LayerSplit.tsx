@@ -8,7 +8,7 @@
 import { Brush, ChevronDown, ChevronUp, Eraser, Eye, EyeOff, Hand, Layers, Loader2, MousePointerClick, Plus, Redo2, Trash2, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, urls } from "../lib/api";
-import { addTo, area, dilate, fileSafe, fromLogits, maskOrder, refineEdges, removeFrom, resizeLogits, samSelection, union, applyPatch, diffMask, type Mask, type MaskPatch } from "../lib/layers";
+import { addTo, area, dilate, fileSafe, fromLogits, maskOrder, refineEdges, removeFrom, samSelection, union, applyPatch, diffMask, type Mask, type MaskPatch } from "../lib/layers";
 import { formatNumber, t } from "../lib/i18n";
 import { shortcut } from "../lib/platform";
 import { cancelSamDownload, Segmenter, type SamResult } from "../lib/sam";
@@ -100,8 +100,9 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
   const samK = Math.min(1, SAM_SIDE / Math.max(mw, mh));
   const sw = Math.max(1, Math.round(mw * samK));
   const sh = Math.max(1, Math.round(mh * samK));
-  /** A SAM output (at `sw`×`sh`) as the selection at the layers' size. */
-  const selection = (logits: Float32Array) => samSelection(resizeLogits(logits, sw, sh, mw, mh), mw, mh);
+  /** A SAM output (at `sw`×`sh`) for a click at (`x`, `y`) (layer pixels) as the selection at the layers' size. */
+  const selection = (logits: Float32Array, x: number, y: number) =>
+    samSelection(logits, sw, sh, { x: x * samK, y: y * samK }, { w: mw, h: mh });
   const src = ref0 ? urls.source(ref0.source) : "";
 
   const [layers, setLayers] = useState<LayerInfo[]>(() => [newLayer(1)]);
@@ -302,7 +303,7 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
       undo();
       redoStack.current = [];
       const pos = (prev.pos + 1) % prev.order.length;
-      const m = selection(prev.result.masks[prev.order[pos]]);
+      const m = selection(prev.result.masks[prev.order[pos]], prev.x, prev.y);
       const change = commit((all, ids) => addTo(all, ids.indexOf(layer), m, false));
       last.current = change ? { ...prev, pos, change } : null;
       return;
@@ -314,7 +315,7 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
         result.iou,
         result.masks.map((m) => area(fromLogits(m))),
       );
-      const m = selection(result.masks[order[0]]);
+      const m = selection(result.masks[order[0]], x, y);
       const change = commit((all, ids) => (remove ? removeFrom(all[ids.indexOf(layer)], m) : addTo(all, ids.indexOf(layer), m, false)));
       last.current = change && !remove ? { x, y, layer, result, order, pos: 0, change } : null;
     } catch (e) {

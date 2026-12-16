@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addTo, applyPatch, diffMask, dilate, erode, fileSafe, fromLogits, grow, maskOrder, refineEdges, removeFrom, resizeLogits, samSelection, union } from "./layers";
+import { addTo, applyPatch, diffMask, dilate, dropSpecks, growRound, erode, fileSafe, fromLogits, grow, maskOrder, refineEdges, removeFrom, resizeLogits, samSelection, union } from "./layers";
 
 describe("layers lab masks", () => {
   it("adding to a layer takes the pixels from the others", () => {
@@ -94,18 +94,21 @@ describe("layers lab masks", () => {
 });
 
 describe("samSelection", () => {
-  it("takes SAM's object and a rim past it, two low-res cells wide", () => {
-    // 512 px: two cells of 256 = 4 px.
+  it("takes SAM's object and a round rim past it, one low-res cell wide", () => {
+    // 512 px: one cell of 256 = 2 px.
     const w = 512;
     const h = 512;
     const logits = new Float32Array(w * h).fill(-5);
     for (let y = 200; y < 300; y++) for (let x = 200; x < 300; x++) logits[y * w + x] = 3;
     const m = samSelection(logits, w, h);
     expect(m[250 * w + 250]).toBe(255);
-    expect(m[250 * w + 196]).toBe(255);
-    expect(m[250 * w + 303]).toBe(255);
-    expect(m[250 * w + 195]).toBe(0);
-    expect(m[195 * w + 250]).toBe(0);
+    expect(m[250 * w + 198]).toBe(255);
+    expect(m[250 * w + 301]).toBe(255);
+    expect(m[250 * w + 197]).toBe(0);
+    expect(m[197 * w + 250]).toBe(0);
+    // Round: a corner grows less than a side (the square left blocks).
+    expect(m[198 * w + 198]).toBe(0);
+    expect(m[199 * w + 199]).toBe(255);
   });
 });
 
@@ -197,5 +200,77 @@ describe("undo patches", () => {
   it("is null when nothing changed", () => {
     const m = Uint8Array.from({ length: 12 }, (_, i) => i);
     expect(diffMask(m, m.slice(), 4)).toBeNull();
+  });
+});
+
+describe("a click's selection", () => {
+  const blank = (w: number, h: number) => new Uint8Array(w * h);
+  const fill = (m: Uint8Array, w: number, x0: number, y0: number, x1: number, y1: number) => {
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) m[y * w + x] = 255;
+  };
+  const count = (m: Uint8Array) => m.reduce((n, v) => n + (v ? 1 : 0), 0);
+
+  it("drops specks, keeps both halves of an object cut in two and the piece clicked", () => {
+    const w = 40;
+    const m = blank(w, 40);
+    fill(m, w, 0, 0, 19, 9); // 200 px
+    fill(m, w, 0, 12, 19, 19); // 160 px: the other half
+    fill(m, w, 30, 30, 31, 31); // 4 px: a speck
+    fill(m, w, 35, 35, 36, 36); // 4 px: a speck, clicked
+    const out = dropSpecks(m, w, 40, { x: 35.4, y: 36 });
+    expect(count(out)).toBe(200 + 160 + 4);
+    expect(out[30 * w + 30]).toBe(0);
+    expect(out[35 * w + 35]).toBe(255);
+  });
+
+  it("fills pinholes, not a real hole or a gap open to the border", () => {
+    const w = 40;
+    const m = blank(w, 40);
+    fill(m, w, 5, 5, 34, 34); // 900 px
+    m[10 * w + 10] = 0; // a pinhole
+    for (let y = 15; y <= 24; y++) for (let x = 15; x <= 24; x++) m[y * w + x] = 0; // a real hole: 100 px >= 5 %
+    const out = dropSpecks(m, w, 40);
+    expect(out[10 * w + 10]).toBe(255);
+    expect(out[20 * w + 20]).toBe(0);
+    expect(out[0]).toBe(0);
+  });
+
+  it("leaves a mask in one piece as it is", () => {
+    const m = blank(10, 10);
+    fill(m, 10, 2, 2, 5, 5);
+    expect(Array.from(dropSpecks(m, 10, 10))).toEqual(Array.from(m));
+  });
+
+  it("grows by a disc: exactly the pixels within the radius", () => {
+    const w = 31;
+    const h = 23;
+    const m = blank(w, h);
+    m[11 * w + 15] = 255;
+    m[3 * w + 2] = 255;
+    for (const r of [1, 3, 6]) {
+      const out = growRound(m, w, h, r);
+      for (let y = 0; y < h; y++)
+        for (let x = 0; x < w; x++) {
+          const near = Math.min((x - 15) ** 2 + (y - 11) ** 2, (x - 2) ** 2 + (y - 3) ** 2) <= r * r;
+          expect(out[y * w + x], `r${r} ${x},${y}`).toBe(near ? 255 : 0);
+        }
+    }
+    expect(Array.from(growRound(blank(5, 5), 5, 5, 2))).toEqual(Array.from(blank(5, 5)));
+  });
+
+  it("is grown at the size asked for, without the specks", () => {
+    const w = 64;
+    const l = new Float32Array(w * w).fill(-5);
+    for (let y = 10; y < 40; y++) for (let x = 10; x < 40; x++) l[y * w + x] = 5; // the object
+    l[60 * w + 60] = 5; // a speck
+    const sel = samSelection(l, w, w, { x: 20, y: 20 }, { w: 256, h: 256 });
+    expect(sel).toHaveLength(256 * 256);
+    expect(sel[240 * 256 + 241]).toBe(0);
+    expect(sel[100 * 256 + 100]).toBe(255);
+    // Grown a little (1/256 of the side: 1 px here) past the edge, which sits near 40 px x 4 = 160.
+    const row = Array.from(sel.subarray(100 * 256, 101 * 256));
+    const right = row.lastIndexOf(255);
+    expect(right).toBeGreaterThanOrEqual(158);
+    expect(right).toBeLessThanOrEqual(162);
   });
 });

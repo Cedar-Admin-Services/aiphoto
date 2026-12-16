@@ -250,7 +250,7 @@ export function InpaintEditor() {
     const near = prev && Math.hypot(prev.x - x, prev.y - y) < Math.max(mw, mh) * 0.015;
     if (!remove && prev && near && ops[ops.length - 1] === prev.op) {
       const pos = (prev.pos + 1) % prev.order.length;
-      const op: Op = { kind: "blob", erase: false, mask: samSelection(prev.result.masks[prev.order[pos]], sw, sh), w: sw, h: sh, colour: paint };
+      const op: Op = { kind: "blob", erase: false, mask: samSelection(prev.result.masks[prev.order[pos]], sw, sh, { x: prev.x * samK, y: prev.y * samK }), w: sw, h: sh, colour: paint };
       lastClick.current = { ...prev, pos, op };
       setOps((o) => [...o.slice(0, -1), op]);
       setRedo([]);
@@ -263,7 +263,7 @@ export function InpaintEditor() {
         result.iou,
         result.masks.map((m) => area(fromLogits(m))),
       );
-      const op: Op = { kind: "blob", erase: remove, mask: samSelection(result.masks[order[0]], sw, sh), w: sw, h: sh, colour: paint };
+      const op: Op = { kind: "blob", erase: remove, mask: samSelection(result.masks[order[0]], sw, sh, { x: x * samK, y: y * samK }), w: sw, h: sh, colour: paint };
       lastClick.current = remove ? null : { x, y, result, order, pos: 0, op };
       setOps((o) => [...o, op]);
       setRedo([]);
