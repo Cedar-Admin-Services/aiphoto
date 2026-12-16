@@ -1591,5 +1591,11 @@
   "users.currentPassword": "目前密碼",
   "users.newPassword": "新密碼",
   "users.ownPasswordHint": "你的其他瀏覽器需要用新密碼重新登入；目前瀏覽器保持登入。",
-  "users.ownPasswordChanged": "密碼已變更。"
+  "users.ownPasswordChanged": "密碼已變更。",
+  "queue.title": "佇列",
+  "queue.you": "你",
+  "queue.noPrompt": "沒有提示詞",
+  "queue.cancel": "取消這張圖片",
+  "queue.cancelConfirm": "要取消 {name} 的圖片嗎？",
+  "sidebar.projectOf": "{name} 的專案"
 }

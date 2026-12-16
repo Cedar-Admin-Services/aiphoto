@@ -401,6 +401,8 @@ function syncProject(prev: State) {
       id,
       title: old?.meta.named ? old.meta.title : titleOf(state.session) ?? old?.meta.title ?? t("store.untitled"),
       named: old?.meta.named,
+      // Whose it is (an admin may have another account's project open).
+      owner: old?.meta.owner,
       updatedAt: edited || !old ? Date.now() : old.meta.updatedAt,
       cover: lastCover(items, old?.lab ?? labsHere.get(id)),
       count: countOf(items),

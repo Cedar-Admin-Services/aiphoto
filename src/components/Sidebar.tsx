@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Folder, FolderOpen, Images, ListChecks, LogOut, PanelLeftClose, Pencil, Settings, SquarePen, Trash2, Users, X } from "lucide-react";
+import { Check, ChevronDown, Folder, FolderOpen, Images, ListChecks, LogOut, PanelLeftClose, Pencil, Settings, SquarePen, Trash2, UserRound, Users, X } from "lucide-react";
 import { inBrowser } from "../lib/platform";
 import { useEffect, useState } from "react";
 import { urls } from "../lib/api";
@@ -256,12 +256,22 @@ export function Sidebar() {
 export function ProjectTitle() {
   const id = useStore((s) => s.projectId);
   const meta = useStore((s) => s.projects.find((p) => p.id === s.projectId));
+  const accounts = useStore((s) => s.accounts);
   const [editing, setEditing] = useState(false);
   if (editing) return <NameField className="title-field" value={meta?.title ?? ""} onSave={(v) => renameProject(id, v)} onDone={() => setEditing(false)} />;
+  // An admin in another account's project: whose it is.
+  const owner = meta && (meta.owner ?? "admin") !== myId() ? (accounts[meta.owner ?? "admin"] ?? meta.owner ?? "admin") : null;
   return (
-    <button className={`project-title ${meta ? "" : "placeholder"}`} title={t("sidebar.renameProject")} onClick={() => setEditing(true)}>
-      {meta?.title ?? t("sidebar.untitledProject")}
-      <Pencil size={13} className="title-pencil" />
-    </button>
+    <>
+      <button className={`project-title ${meta ? "" : "placeholder"}`} title={t("sidebar.renameProject")} onClick={() => setEditing(true)}>
+        {meta?.title ?? t("sidebar.untitledProject")}
+        <Pencil size={13} className="title-pencil" />
+      </button>
+      {owner && (
+        <span className="project-owner" title={t("sidebar.projectOf", { name: owner })}>
+          <UserRound size={13} aria-hidden /> {owner}
+        </span>
+      )}
+    </>
   );
 }

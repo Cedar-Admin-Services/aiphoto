@@ -737,6 +737,17 @@ pre.diag { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font
 .private-pill { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 999px; border: 0; background: var(--invert-bg); color: var(--invert-text); font: inherit; font-size: 13px; cursor: pointer; }
 /* The shared queue while other accounts' work is in it (TopBar QueueChip). */
 .queue-chip { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 999px; background: var(--ground); box-shadow: inset 0 0 0 1px var(--border); color: var(--text-2); font-size: 13px; white-space: nowrap; }
+.queue-chip.clickable { cursor: pointer; border: none; font: inherit; }
+.queue-chip.clickable:hover, .queue-chip.clickable.active { filter: brightness(1.15); }
+.queue-menu { width: min(380px, 92vw); max-height: 60vh; overflow: auto; }
+.queue-list { list-style: none; margin: 0; padding: 0 4px 4px; display: flex; flex-direction: column; gap: 2px; }
+.queue-list li { display: grid; grid-template-columns: 1fr auto; grid-template-rows: auto auto; column-gap: 8px; align-items: center; padding: 8px 8px; border-radius: 10px; }
+.queue-list li:hover { background: var(--surface); }
+.queue-list .queue-row { display: flex; gap: 8px; align-items: baseline; font-size: 13px; min-width: 0; }
+.queue-list .queue-row .muted { font-size: 12px; }
+.queue-list .queue-prompt { grid-column: 1; font-size: 12.5px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-list .icon-btn { grid-column: 2; grid-row: 1 / span 2; width: 28px; height: 28px; }
+.project-owner { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 2px 8px; border-radius: 999px; font-size: 12px; color: var(--text-2); background: var(--surface); white-space: nowrap; flex: none; }
 /* Sidebar: an admin's switch between their own work and everyone's, and whose a project is. */
 .side-switch { cursor: default; }
 .side-switch > span { flex: 1; }

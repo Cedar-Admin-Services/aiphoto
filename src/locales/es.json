@@ -1621,5 +1621,11 @@
   "users.currentPassword": "Contraseña actual",
   "users.newPassword": "Contraseña nueva",
   "users.ownPasswordHint": "Tus otros navegadores tendrán que iniciar sesión con la contraseña nueva; este mantiene la sesión.",
-  "users.ownPasswordChanged": "Contraseña cambiada."
+  "users.ownPasswordChanged": "Contraseña cambiada.",
+  "queue.title": "Cola",
+  "queue.you": "Tú",
+  "queue.noPrompt": "Sin prompt",
+  "queue.cancel": "Cancelar esta imagen",
+  "queue.cancelConfirm": "¿Cancelar la imagen de {name}?",
+  "sidebar.projectOf": "Proyecto de {name}"
 }

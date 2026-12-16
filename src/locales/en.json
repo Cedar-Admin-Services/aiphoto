@@ -1621,5 +1621,11 @@
   "users.currentPassword": "Current password",
   "users.newPassword": "New password",
   "users.ownPasswordHint": "Your other browsers sign in again with the new password; this one stays signed in.",
-  "users.ownPasswordChanged": "Password changed."
+  "users.ownPasswordChanged": "Password changed.",
+  "queue.title": "Queue",
+  "queue.you": "You",
+  "queue.noPrompt": "No prompt",
+  "queue.cancel": "Cancel this image",
+  "queue.cancelConfirm": "Cancel {name}'s image?",
+  "sidebar.projectOf": "{name}'s project"
 }

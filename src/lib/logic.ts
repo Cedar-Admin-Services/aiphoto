@@ -511,6 +511,13 @@ export function queueAhead(all: JobView[], nowMs: number, job?: JobView): { coun
   return { count, seconds };
 }
 
+/** The jobs being made or waiting (everyone's, for an admin): the running ones first, then in
+ * queue order. */
+export function activeQueue(all: JobView[]): JobView[] {
+  const waiting = (j: JobView) => (j.status === "queued" ? 1 : 0);
+  return all.filter((j) => !FINISHED.includes(j.status)).sort((a, b) => waiting(a) - waiting(b) || a.queue_position - b.queue_position || a.created_at.localeCompare(b.created_at));
+}
+
 /** Short truthful status text for a job. */
 export function jobLabel(j: JobView): string {
   switch (j.status) {

@@ -1621,5 +1621,11 @@
   "users.currentPassword": "Mot de passe actuel",
   "users.newPassword": "Nouveau mot de passe",
   "users.ownPasswordHint": "Vos autres navigateurs devront se reconnecter avec le nouveau mot de passe ; celui-ci reste connecté.",
-  "users.ownPasswordChanged": "Mot de passe modifié."
+  "users.ownPasswordChanged": "Mot de passe modifié.",
+  "queue.title": "File d'attente",
+  "queue.you": "Vous",
+  "queue.noPrompt": "Aucun prompt",
+  "queue.cancel": "Annuler cette image",
+  "queue.cancelConfirm": "Annuler l'image de {name} ?",
+  "sidebar.projectOf": "Projet de {name}"
 }

@@ -1591,5 +1591,11 @@
   "users.currentPassword": "当前密码",
   "users.newPassword": "新密码",
   "users.ownPasswordHint": "你的其他浏览器需要用新密码重新登录；当前浏览器保持登录。",
-  "users.ownPasswordChanged": "密码已更改。"
+  "users.ownPasswordChanged": "密码已更改。",
+  "queue.title": "队列",
+  "queue.you": "你",
+  "queue.noPrompt": "没有提示词",
+  "queue.cancel": "取消这张图片",
+  "queue.cancelConfirm": "取消 {name} 的图片？",
+  "sidebar.projectOf": "{name} 的项目"
 }

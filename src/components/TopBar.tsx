@@ -1,14 +1,14 @@
 // The top bar: the project's title, then undo/redo, the update pill, the status capsule,
 // private mode, the Help menu (shortcuts, video guides, prompt tips) and (only while the sidebar is hidden) Settings, then the window's
 // buttons. Its own file so the launch video (marketing/video) shows the same bar.
-import { ArrowDownToLine, CircleHelp, CirclePlay, EyeOff, Hourglass, Keyboard, Lightbulb, LogOut, PanelLeft, Redo2, Settings, SquarePen, Undo2 } from "lucide-react";
-import { formatDuration, queueAhead } from "../lib/logic";
+import { ArrowDownToLine, CircleHelp, CirclePlay, EyeOff, Hourglass, Keyboard, Lightbulb, LogOut, PanelLeft, Redo2, Settings, SquarePen, Undo2, X } from "lucide-react";
+import { activeQueue, formatDuration, jobLabel, queueAhead } from "../lib/logic";
 import type { ReactNode } from "react";
-import { api } from "../lib/api";
+import { api, isAdmin } from "../lib/api";
 import { native } from "../lib/native";
 import { haptic } from "../lib/haptics";
 import { inBrowser, isNarrow, shortcut } from "../lib/platform";
-import { getState, isMissingModel, newProject, openModelSetup, redoVersion, refreshStatus, setPrivateMode, setState, signOut, toastError, undoKey, undoVersion, useStore } from "../lib/store";
+import { getState, isMissingModel, myId, newProject, openModelSetup, redoVersion, refreshStatus, setPrivateMode, setState, signOut, toastError, undoKey, undoVersion, useStore } from "../lib/store";
 import { installUpdate } from "../lib/updates";
 import { SilkSpin } from "./Cocoon";
 import { ProjectTitle, Wordmark } from "./Sidebar";
@@ -160,10 +160,61 @@ export function HelpMenu() {
   );
 }
 
+/** Admins (with other accounts): every job being made or waiting, whose it is, and a way to
+ * cancel one. */
+function AdminQueue() {
+  const jobs = useStore((s) => s.jobs);
+  const accounts = useStore((s) => s.accounts);
+  const queue = activeQueue(Object.values(jobs));
+  if (!queue.length) return null;
+  const { count, seconds } = queueAhead(queue, Date.now());
+  const label = t("topBar.queue", { count, time: formatDuration(seconds) });
+  const whose = (owner?: string | null) => ((owner ?? "admin") === myId() ? t("queue.you") : (accounts[owner ?? "admin"] ?? owner ?? "admin"));
+  const cancel = (id: string, owner?: string | null) => {
+    if ((owner ?? "admin") !== myId() && !window.confirm(t("queue.cancelConfirm", { name: whose(owner) }))) return;
+    api.cancel(id).catch(toastError);
+  };
+  return (
+    <Popover
+      className="queue-menu"
+      placement="bottom-end"
+      trigger={(open, toggle) => (
+        <button className={`queue-chip clickable ${open ? "active" : ""}`} title={t("queue.title")} aria-label={label} aria-haspopup="dialog" aria-expanded={open} onClick={toggle}>
+          <Hourglass size={14} /> {label}
+        </button>
+      )}
+    >
+      {() => (
+        <div role="dialog" aria-label={t("queue.title")}>
+          <div className="label">{t("queue.title")}</div>
+          <ul className="queue-list">
+            {queue.map((j) => (
+              <li key={j.id}>
+                <div className="queue-row">
+                  <strong>{whose(j.owner)}</strong>
+                  <span className="muted">{jobLabel(j)}</span>
+                </div>
+                <span className="queue-prompt" title={j.prompt}>
+                  {j.prompt.trim() || t("queue.noPrompt")}
+                </span>
+                <IconButton title={t("queue.cancel")} onClick={() => cancel(j.id, j.owner)}>
+                  <X size={15} />
+                </IconButton>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Popover>
+  );
+}
+
 /** The shared queue, while other accounts' work is in it: how many jobs and about how long, so a
  * person knows what theirs waits for. Hidden when only one's own jobs run (their cards show it). */
 function QueueChip() {
   const jobs = useStore((s) => s.jobs);
+  const manyAccounts = useStore((s) => Object.keys(s.accounts).length > 1);
+  if (isAdmin() && manyAccounts) return <AdminQueue />;
   const list = Object.values(jobs);
   if (!list.some((j) => j.redacted && !["done", "failed", "cancelled"].includes(j.status))) return null;
   const { count, seconds } = queueAhead(list, Date.now());

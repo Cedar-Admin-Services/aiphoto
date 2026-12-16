@@ -1621,5 +1621,11 @@
   "users.currentPassword": "Password attuale",
   "users.newPassword": "Nuova password",
   "users.ownPasswordHint": "Gli altri tuoi browser dovranno accedere con la nuova password; questo resta connesso.",
-  "users.ownPasswordChanged": "Password cambiata."
+  "users.ownPasswordChanged": "Password cambiata.",
+  "queue.title": "Coda",
+  "queue.you": "Tu",
+  "queue.noPrompt": "Nessun prompt",
+  "queue.cancel": "Annulla questa immagine",
+  "queue.cancelConfirm": "Annullare l'immagine di {name}?",
+  "sidebar.projectOf": "Progetto di {name}"
 }

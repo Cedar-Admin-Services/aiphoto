@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   queueAhead,
+  activeQueue,
   cutoutText,
   downloadIsFor,
   jobStepText,
@@ -836,6 +837,15 @@ describe("queueAhead", () => {
     const done = job("e", "done", 0, { estimated_seconds: 500 });
     expect(queueAhead([running, first, mine, after, done], now, mine)).toEqual({ count: 2, seconds: 30 + 40 });
     expect(queueAhead([running, first, mine, after, done], now)).toEqual({ count: 4, seconds: 30 + 40 + 30 + 99 });
+  });
+
+  it("lists the jobs in work first, then the waiting ones in order, without finished ones", () => {
+    const later = job("w2", "queued", 2, { created_at: "2026-12-16T09:00:02Z", owner: "u_bo" });
+    const next = job("w1", "queued", 1, { created_at: "2026-12-16T09:00:03Z", owner: "u_ana" });
+    const running = job("r", "running", 0, { created_at: "2026-12-16T09:00:01Z" });
+    const done = job("d", "done", 0, { created_at: "2026-12-16T08:00:00Z" });
+    expect(activeQueue([later, done, next, running]).map((j) => j.id)).toEqual(["r", "w1", "w2"]);
+    expect(activeQueue([done])).toEqual([]);
   });
 
   it("counts a job past its estimate as nearly done, and one without an estimate as typical", () => {
