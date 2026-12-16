@@ -135,6 +135,22 @@ async function createSessions(at: (file: string) => string, webgpu: boolean): Pr
   return { o, enc, dec, device, exclusive };
 }
 
+/** Loads the selection model in the background when its files are there (never downloads), so
+ * the first Select is ready at once instead of waiting for the model. `delayMs`: after startup's
+ * own requests. Errors are ignored: Select loads it again when used. */
+export function preloadSam(delayMs = 1500): Promise<void> {
+  return new Promise((done) =>
+    window.setTimeout(async () => {
+      try {
+        if ((await api.segmentStatus().catch(() => null))?.installed) await sessions(urls.segmentModel, true);
+      } catch (e) {
+        console.warn("selection model not preloaded", e);
+      }
+      done();
+    }, delayMs),
+  );
+}
+
 /** Releases the shared sessions (tests; a page that is done with selection for good). */
 export async function releaseSamSessions() {
   const all = [...shared.values()];

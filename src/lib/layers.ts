@@ -48,6 +48,81 @@ export function samSelection(logits: ArrayLike<number>, w: number, h: number): M
   return dilate(fromLogits(logits), w, h, Math.max(1, Math.round(Math.max(w, h) * SAM_GROW)));
 }
 
+/** SAM logits at `w`×`h` resized to `W`×`H` (bilinear, pixel centres aligned), as SAM's decoder
+ * resizes its own 256² output. Lets a click be decoded at most 1024 px and only the chosen mask be
+ * enlarged: decoding all four outputs at 2048 px blocked the page ~0.4 s per click (Chromium,
+ * 2899×2560 photo, 2026-12-16). */
+export function resizeLogits(logits: ArrayLike<number>, w: number, h: number, W: number, H: number): Float32Array {
+  const out = new Float32Array(W * H);
+  if (w === W && h === H) {
+    out.set(logits);
+    return out;
+  }
+  const sx = w / W;
+  const sy = h / H;
+  for (let Y = 0; Y < H; Y++) {
+    const fy = Math.min(h - 1, Math.max(0, (Y + 0.5) * sy - 0.5));
+    const y0 = Math.floor(fy);
+    const y1 = Math.min(h - 1, y0 + 1);
+    const ty = fy - y0;
+    for (let X = 0; X < W; X++) {
+      const fx = Math.min(w - 1, Math.max(0, (X + 0.5) * sx - 0.5));
+      const x0 = Math.floor(fx);
+      const x1 = Math.min(w - 1, x0 + 1);
+      const tx = fx - x0;
+      const a = logits[y0 * w + x0] + (logits[y0 * w + x1] - logits[y0 * w + x0]) * tx;
+      const b = logits[y1 * w + x0] + (logits[y1 * w + x1] - logits[y1 * w + x0]) * tx;
+      out[Y * W + X] = a + (b - a) * ty;
+    }
+  }
+  return out;
+}
+
+/** What one edit changed in a mask: the box around the changed pixels, before and after. An undo
+ * step keeps only this: whole copies of every changed layer took ~7 MB per click at 2048 px. */
+export interface MaskPatch {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  before: Uint8Array;
+  after: Uint8Array;
+}
+
+/** The patch from `before` to `after` (`w` wide), or null when nothing changed. */
+export function diffMask(before: Mask, after: Mask, w: number): MaskPatch | null {
+  const h = Math.floor(after.length / w);
+  let x0 = w;
+  let y0 = h;
+  let x1 = -1;
+  let y1 = -1;
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++)
+      if (before[row + x] !== after[row + x]) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        y1 = y;
+      }
+  }
+  if (x1 < 0) return null;
+  const pw = x1 - x0 + 1;
+  const ph = y1 - y0 + 1;
+  const crop = (m: Mask) => {
+    const out = new Uint8Array(pw * ph);
+    for (let y = 0; y < ph; y++) out.set(m.subarray((y0 + y) * w + x0, (y0 + y) * w + x0 + pw), y * pw);
+    return out;
+  };
+  return { x: x0, y: y0, w: pw, h: ph, before: crop(before), after: crop(after) };
+}
+
+/** Writes a patch's `side` back into `m` (`w` wide): undo puts "before", redo "after". */
+export function applyPatch(m: Mask, w: number, p: MaskPatch, side: "before" | "after") {
+  const src = p[side];
+  for (let y = 0; y < p.h; y++) m.set(src.subarray(y * p.w, (y + 1) * p.w), (p.y + y) * w + p.x);
+}
+
 /** Per pixel, the largest alpha of any layer: the background's holes. */
 export function union(masks: Mask[], n: number): Mask {
   const out = new Uint8Array(n);
@@ -59,23 +134,48 @@ export function union(masks: Mask[], n: number): Mask {
 export function dilate(m: Mask, w: number, h: number, r: number): Mask {
   r = Math.round(r);
   if (r <= 0) return m.slice();
+  return maxFilter(m, w, h, r, r, r, r);
+}
+
+/** Per pixel, the largest value in the box [x - left, x + right] × [y - up, y + down] (clamped to
+ * the image), as two line passes. Each line uses van Herk / Gil-Werman: O(1) per pixel whatever the
+ * reach. The plain loop took O(reach) per pixel: ~150 ms for one click's selection at 2048 px
+ * (reach 16), most of what blocked the layers lab per click (Node 22, 2026-12-16). */
+function maxFilter(m: Mask, w: number, h: number, left: number, right: number, up: number, down: number): Mask {
   const tmp = new Uint8Array(m.length);
   const out = new Uint8Array(m.length);
-  const run = (src: Mask, dst: Mask, len: number, count: number, step: number, stride: number) => {
-    for (let c = 0; c < count; c++) {
-      const base = c * stride;
-      for (let i = 0; i < len; i++) {
-        let v = 0;
-        const lo = Math.max(0, i - r);
-        const hi = Math.min(len - 1, i + r);
-        for (let j = lo; j <= hi && v < 255; j++) v = Math.max(v, src[base + j * step]);
-        dst[base + i * step] = v;
-      }
-    }
-  };
-  run(m, tmp, w, h, 1, w); // rows
-  run(tmp, out, h, w, w, 1); // columns
+  maxLines(m, tmp, w, h, 1, w, left, right); // rows
+  maxLines(tmp, out, h, w, w, 1, up, down); // columns
   return out;
+}
+
+/** `count` lines of `len` values (`step` apart, lines `stride` apart): dst[i] = max src[i - a .. i + b]. */
+function maxLines(src: Mask, dst: Mask, len: number, count: number, step: number, stride: number, a: number, b: number) {
+  a = Math.max(0, Math.round(a));
+  b = Math.max(0, Math.round(b));
+  const k = a + b + 1;
+  // The line with `a` zeros before and enough after for whole blocks of `k` (zeros never win a max).
+  const n = Math.ceil((len + a + b) / k) * k;
+  const pad = new Uint8Array(n);
+  const g = new Uint8Array(n); // max from the start of its block
+  const hh = new Uint8Array(n); // max to the end of its block
+  for (let c = 0; c < count; c++) {
+    const base = c * stride;
+    for (let i = 0; i < len; i++) pad[a + i] = src[base + i * step];
+    for (let s0 = 0; s0 < n; s0 += k) {
+      const e = s0 + k - 1;
+      let v = (g[s0] = pad[s0]);
+      for (let j = s0 + 1; j <= e; j++) g[j] = v = v > pad[j] ? v : pad[j];
+      v = hh[e] = pad[e];
+      for (let j = e - 1; j >= s0; j--) hh[j] = v = v > pad[j] ? v : pad[j];
+    }
+    // Output i's window is [i, i + k - 1] in `pad`: the end of one block and the start of the next.
+    for (let i = 0; i < len; i++) {
+      const x = hh[i];
+      const y = g[i + k - 1];
+      dst[base + i * step] = x > y ? x : y;
+    }
+  }
 }
 
 /** SAM's multimask outputs to try for one click, best first: the highest predicted IoU, then the
@@ -111,27 +211,9 @@ export function erode(m: Mask, w: number, h: number, r: number): Mask {
 
 /** Grows a mask by a different amount each way (px): `down` = towards the bottom of the image. */
 export function grow(m: Mask, w: number, h: number, by: { left: number; right: number; up: number; down: number }): Mask {
-  const tmp = new Uint8Array(m.length);
-  const out = new Uint8Array(m.length);
   // Output pixel x is on if an input pixel in [x - right, x + left] is (the mask moved right by up
   // to `right`, left by up to `left`); the same with rows.
-  for (let y = 0; y < h; y++)
-    for (let x = 0; x < w; x++) {
-      let v = 0;
-      const lo = Math.max(0, x - Math.round(by.right));
-      const hi = Math.min(w - 1, x + Math.round(by.left));
-      for (let j = lo; j <= hi && v < 255; j++) v = Math.max(v, m[y * w + j]);
-      tmp[y * w + x] = v;
-    }
-  for (let x = 0; x < w; x++)
-    for (let y = 0; y < h; y++) {
-      let v = 0;
-      const lo = Math.max(0, y - Math.round(by.down));
-      const hi = Math.min(h - 1, y + Math.round(by.up));
-      for (let j = lo; j <= hi && v < 255; j++) v = Math.max(v, tmp[j * w + x]);
-      out[y * w + x] = v;
-    }
-  return out;
+  return maxFilter(m, w, h, by.right, by.left, by.down, by.up);
 }
 
 /** Mean of `a` over a (2r+1)² box, clamped at the borders (integral image). */

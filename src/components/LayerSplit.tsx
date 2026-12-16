@@ -8,7 +8,7 @@
 import { Brush, ChevronDown, ChevronUp, Eraser, Eye, EyeOff, Hand, Layers, Loader2, MousePointerClick, Plus, Redo2, Trash2, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, urls } from "../lib/api";
-import { addTo, area, dilate, fileSafe, fromLogits, maskOrder, refineEdges, removeFrom, samSelection, union, type Mask } from "../lib/layers";
+import { addTo, area, dilate, fileSafe, fromLogits, maskOrder, refineEdges, removeFrom, resizeLogits, samSelection, union, applyPatch, diffMask, type Mask, type MaskPatch } from "../lib/layers";
 import { formatNumber, t } from "../lib/i18n";
 import { shortcut } from "../lib/platform";
 import { cancelSamDownload, Segmenter, type SamResult } from "../lib/sam";
@@ -27,6 +27,8 @@ const STICKERS_KEY = "kokon.layers.stickers";
 const MAX_MASK_SIDE = 2048;
 const COLORS = ["#ff3b6b", "#2f9bff", "#ffb020", "#22c55e", "#a855f7", "#14b8a6", "#f97316", "#e11d48"];
 const MAX_UNDO = 30;
+/** SAM decodes a click at most this size (as InpaintEditor); the chosen mask is then enlarged. */
+const SAM_SIDE = 1024;
 
 interface LayerInfo {
   id: string;
@@ -35,9 +37,9 @@ interface LayerInfo {
   hidden: boolean;
 }
 
+/** One undo step: per layer it changed, the box of pixels it changed. */
 interface Change {
-  before: Map<string, Mask>;
-  after: Map<string, Mask>;
+  patches: Map<string, MaskPatch>;
 }
 
 /** The last click with the Select tool: clicking the same spot again cycles SAM's outputs. */
@@ -95,6 +97,11 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
   const scale = Math.min(1, MAX_MASK_SIDE / Math.max(srcW, srcH));
   const mw = Math.max(1, Math.round(srcW * scale));
   const mh = Math.max(1, Math.round(srcH * scale));
+  const samK = Math.min(1, SAM_SIDE / Math.max(mw, mh));
+  const sw = Math.max(1, Math.round(mw * samK));
+  const sh = Math.max(1, Math.round(mh * samK));
+  /** A SAM output (at `sw`×`sh`) as the selection at the layers' size. */
+  const selection = (logits: Float32Array) => samSelection(resizeLogits(logits, sw, sh, mw, mh), mw, mh);
   const src = ref0 ? urls.source(ref0.source) : "";
 
   const [layers, setLayers] = useState<LayerInfo[]>(() => [newLayer(1)]);
@@ -176,7 +183,7 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
         setSamPct(null);
         if (!s) return setSam("missing");
         setSam("encoding");
-        await s.encode(await full.current!, mw, mh);
+        await s.encode(await full.current!, sw, sh);
         if (gone) return;
         segmenter.current = s;
         setSam("ready");
@@ -190,7 +197,7 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
       segmenter.current?.dispose();
       segmenter.current = null;
     };
-  }, [src, mw, mh]);
+  }, [src, sw, sh]);
 
   /** Runs `mutate` on the masks (top layer first) and records what changed for Undo. */
   const commit = useCallback(
@@ -199,45 +206,43 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
       const all = ids.map(maskOf);
       const before = all.map((m) => m.slice());
       mutate(all, ids);
-      const change: Change = { before: new Map(), after: new Map() };
+      const change: Change = { patches: new Map() };
       all.forEach((m, k) => {
-        const b = before[k];
-        for (let i = 0; i < m.length; i++)
-          if (m[i] !== b[i]) {
-            change.before.set(ids[k], b);
-            change.after.set(ids[k], m.slice());
-            break;
-          }
+        const p = diffMask(before[k], m, mw);
+        if (p) change.patches.set(ids[k], p);
       });
-      if (!change.before.size) return null;
+      if (!change.patches.size) return null;
       undoStack.current = [...undoStack.current, change].slice(-MAX_UNDO);
       redoStack.current = [];
       bump();
       return change;
     },
-    [maskOf],
+    [maskOf, mw],
   );
 
-  const restore = (m: Map<string, Mask>) => {
-    for (const [id, v] of m) if (masks.current.has(id)) masks.current.set(id, v.slice());
+  const restore = (c: Change, side: "before" | "after") => {
+    for (const [id, p] of c.patches) {
+      const m = masks.current.get(id);
+      if (m) applyPatch(m, mw, p, side);
+    }
   };
 
   const undo = useCallback(() => {
     const c = undoStack.current.pop();
     if (!c) return;
-    restore(c.before);
+    restore(c, "before");
     redoStack.current.push(c);
     last.current = null;
     bump();
-  }, []);
+  }, [mw]);
 
   const redo = useCallback(() => {
     const c = redoStack.current.pop();
     if (!c) return;
-    restore(c.after);
+    restore(c, "after");
     undoStack.current.push(c);
     bump();
-  }, []);
+  }, [mw]);
 
   // The overlay: layer colours, or the background / the active layer alone on a checkerboard.
   useEffect(() => {
@@ -297,19 +302,19 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
       undo();
       redoStack.current = [];
       const pos = (prev.pos + 1) % prev.order.length;
-      const m = samSelection(prev.result.masks[prev.order[pos]], mw, mh);
+      const m = selection(prev.result.masks[prev.order[pos]]);
       const change = commit((all, ids) => addTo(all, ids.indexOf(layer), m, false));
       last.current = change ? { ...prev, pos, change } : null;
       return;
     }
     setBusy(t("layerSplit.selecting"));
     try {
-      const result = await s.predict([{ x, y, label: 1 }], mw, mh);
+      const result = await s.predict([{ x: x * samK, y: y * samK, label: 1 }], sw, sh);
       const order = maskOrder(
         result.iou,
         result.masks.map((m) => area(fromLogits(m))),
       );
-      const m = samSelection(result.masks[order[0]], mw, mh);
+      const m = selection(result.masks[order[0]]);
       const change = commit((all, ids) => (remove ? removeFrom(all[ids.indexOf(layer)], m) : addTo(all, ids.indexOf(layer), m, false)));
       last.current = change && !remove ? { x, y, layer, result, order, pos: 0, change } : null;
     } catch (e) {
@@ -414,7 +419,7 @@ export function LayerSplit({ onSplit, onBack }: { onSplit: (doc: LayerDoc) => vo
     if (!rest.length) return;
     masks.current.delete(id);
     // Undo steps that touched it can no longer be replayed in full.
-    undoStack.current = undoStack.current.filter((c) => !c.before.has(id));
+    undoStack.current = undoStack.current.filter((c) => !c.patches.has(id));
     redoStack.current = [];
     last.current = null;
     setLayers(rest);

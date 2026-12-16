@@ -43,12 +43,13 @@ vi.mock("onnxruntime-web", () => {
     },
   };
 });
+let installed = true;
 vi.mock("./api", () => ({
-  api: { segmentStatus: async () => ({ installed: true, bytes: 1 }) },
+  api: { segmentStatus: async () => ({ installed, bytes: 1 }) },
   urls: { segmentModel: (f: string) => `/segment/models/${f}` },
 }));
 
-const { Segmenter, releaseSamSessions } = await import("./sam");
+const { Segmenter, preloadSam, releaseSamSessions } = await import("./sam");
 
 /** A 2x2 canvas stand-in: jsdom has no 2D context. */
 beforeEach(() => {
@@ -61,6 +62,7 @@ afterEach(async () => {
   await releaseSamSessions();
   created.length = 0;
   failCreate = false;
+  installed = true;
   vi.restoreAllMocks();
 });
 
@@ -110,5 +112,20 @@ describe("Segmenter", () => {
     await releaseSamSessions();
     expect(enc.release).toHaveBeenCalledOnce();
     expect(dec.release).toHaveBeenCalledOnce();
+  });
+
+  it("preloads the sessions at startup, and Select then uses them", async () => {
+    await preloadSam(0);
+    expect(created).toHaveLength(2);
+    // The app's editors load the WebGPU-first set, the one preloaded: nothing new is made.
+    expect(await Segmenter.load(true)).toBeTruthy();
+    expect(await Segmenter.load()).toBeTruthy();
+    expect(created).toHaveLength(2);
+  });
+
+  it("never downloads the model to preload it", async () => {
+    installed = false;
+    await preloadSam(0);
+    expect(created).toHaveLength(0);
   });
 });

@@ -30,6 +30,7 @@ import { BareTitleBar } from "./components/TitleBar";
 import { TopBar } from "./components/TopBar";
 import { autoCheckForUpdate } from "./lib/updates";
 import { t } from "./lib/i18n";
+import { preloadSam } from "./lib/sam";
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|bmp|gif|tiff?|heic|heif)$/i;
 const REPO_URL = "https://github.com/GabrieleLozupone/kokon";
@@ -176,6 +177,8 @@ export default function App() {
         setState({ needsSetup: !cfg.setupComplete, ...(!welcomeSeen ? { overlay: "welcome" } : whatsNew ? { overlay: "whats-new" } : {}) });
         if (macOn) await turnOnMacEngine();
         setBoot("ok");
+        // The selection model too (when downloaded), so Select and the layers lab start at once.
+        if (cfg.setupComplete) void preloadSam();
         if (!inBrowser) autoCheckForUpdate();
         // Own model files that run but don't suit Kokon's 8 steps (the base model instead of Turbo).
         if (cfg.setupComplete && !inBrowser)

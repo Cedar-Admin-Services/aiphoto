@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addTo, dilate, erode, fileSafe, fromLogits, grow, maskOrder, refineEdges, removeFrom, samSelection, union } from "./layers";
+import { addTo, applyPatch, diffMask, dilate, erode, fileSafe, fromLogits, grow, maskOrder, refineEdges, removeFrom, resizeLogits, samSelection, union } from "./layers";
 
 describe("layers lab masks", () => {
   it("adding to a layer takes the pixels from the others", () => {
@@ -106,5 +106,96 @@ describe("samSelection", () => {
     expect(m[250 * w + 303]).toBe(255);
     expect(m[250 * w + 195]).toBe(0);
     expect(m[195 * w + 250]).toBe(0);
+  });
+});
+
+describe("resizeLogits", () => {
+  it("keeps the size as it is", () => {
+    const l = new Float32Array([1, -2, 3, -4]);
+    expect(Array.from(resizeLogits(l, 2, 2, 2, 2))).toEqual([1, -2, 3, -4]);
+  });
+
+  it("enlarges smoothly, the edge where the sign changes staying in place", () => {
+    // Left half selected (> 0), right half not, at 4 px; at 8 px the edge stays in the middle.
+    const l = new Float32Array([1, 1, -1, -1, 1, 1, -1, -1]);
+    const big = resizeLogits(l, 4, 2, 8, 4);
+    expect(big).toHaveLength(32);
+    for (let y = 0; y < 4; y++) {
+      const row = Array.from(big.slice(y * 8, y * 8 + 8)).map((v) => (v > 0 ? 1 : 0));
+      expect(row).toEqual([1, 1, 1, 1, 0, 0, 0, 0]);
+    }
+    expect(Math.max(...big)).toBeLessThanOrEqual(1);
+    expect(Math.min(...big)).toBeGreaterThanOrEqual(-1);
+  });
+
+  it("gives the same selection as decoding at full size, for a disc", () => {
+    // A disc's logits (signed distance) at 64 px and at 256 px: the enlarged one matches within a pixel's ring.
+    const disc = (n: number) => Float32Array.from({ length: n * n }, (_, i) => n / 4 - Math.hypot((i % n) + 0.5 - n / 2, Math.floor(i / n) + 0.5 - n / 2));
+    const big = resizeLogits(disc(64), 64, 64, 256, 256);
+    const ref = disc(256);
+    let differ = 0;
+    for (let i = 0; i < ref.length; i++) if (big[i] > 0 !== ref[i] > 0) differ++;
+    expect(differ / ref.length).toBeLessThan(0.01);
+  });
+});
+
+describe("max filter (dilate, erode, grow)", () => {
+  /** The plain loop they used before, as the reference. */
+  const naive = (m: Uint8Array, w: number, h: number, l: number, r: number, u: number, d: number) => {
+    const out = new Uint8Array(m.length);
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        let v = 0;
+        for (let yy = Math.max(0, y - u); yy <= Math.min(h - 1, y + d); yy++)
+          for (let xx = Math.max(0, x - l); xx <= Math.min(w - 1, x + r); xx++) v = Math.max(v, m[yy * w + xx]);
+        out[y * w + x] = v;
+      }
+    return out;
+  };
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+  const sizes: [number, number][] = [[1, 1], [1, 9], [13, 1], [17, 11], [40, 23]];
+
+  it("dilate gives the same result as the plain loop, for every reach", () => {
+    for (const [w, h] of sizes)
+      for (const r of [1, 2, 3, 5, 8, 30]) {
+        const m = Uint8Array.from({ length: w * h }, () => (rnd() < 0.1 ? Math.floor(rnd() * 256) : 0));
+        expect(Array.from(dilate(m, w, h, r)), `${w}x${h} r${r}`).toEqual(Array.from(naive(m, w, h, r, r, r, r)));
+        const inv = Uint8Array.from(m, (v) => 255 - v);
+        const ref = Uint8Array.from(naive(inv, w, h, r, r, r, r), (v) => 255 - v);
+        expect(Array.from(erode(m, w, h, r)), `erode ${w}x${h} r${r}`).toEqual(Array.from(ref));
+      }
+  });
+
+  it("grow reaches each side by its own amount", () => {
+    for (const [w, h] of sizes)
+      for (const by of [{ left: 0, right: 3, up: 1, down: 0 }, { left: 4, right: 0, up: 0, down: 6 }, { left: 2, right: 5, up: 3, down: 1 }]) {
+        const m = Uint8Array.from({ length: w * h }, () => (rnd() < 0.05 ? 255 : 0));
+        expect(Array.from(grow(m, w, h, by))).toEqual(Array.from(naive(m, w, h, by.right, by.left, by.down, by.up)));
+      }
+  });
+});
+
+
+describe("undo patches", () => {
+  it("keeps only the changed box, and undo/redo give back each mask exactly", () => {
+    const w = 10;
+    const before = new Uint8Array(w * 8);
+    before[5] = 9; // outside the change: never touched
+    const after = before.slice();
+    for (const [x, y] of [[2, 3], [6, 4], [4, 6]]) after[y * w + x] = 255;
+    const p = diffMask(before, after, w)!;
+    expect([p.x, p.y, p.w, p.h]).toEqual([2, 3, 5, 4]);
+    expect(p.before).toHaveLength(20);
+    const m = after.slice();
+    applyPatch(m, w, p, "before");
+    expect(Array.from(m)).toEqual(Array.from(before));
+    applyPatch(m, w, p, "after");
+    expect(Array.from(m)).toEqual(Array.from(after));
+  });
+
+  it("is null when nothing changed", () => {
+    const m = Uint8Array.from({ length: 12 }, (_, i) => i);
+    expect(diffMask(m, m.slice(), 4)).toBeNull();
   });
 });
