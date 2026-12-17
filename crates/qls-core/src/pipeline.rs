@@ -253,6 +253,9 @@ fn draw_over(base: &RgbaImage, top: &RgbaImage) -> RgbaImage {
 /// like "extend left" still describe the task.
 pub fn effective_prompt(plan: &Plan, prompt: &str) -> String {
     let p = prompt.trim();
+    if plan.prompt_style == crate::config::PromptStyle::Plain {
+        return p.to_string();
+    }
     if plan.prompt_style == crate::config::PromptStyle::Ideogram {
         // Ideogram 4.6 edits from instruction captions (ideogram.rs); a painted area gets its
         // own in the Inpaint branch. New images keep the prompt as written.

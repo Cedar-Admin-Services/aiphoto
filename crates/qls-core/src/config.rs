@@ -52,6 +52,10 @@ pub const QWEN_IMAGE_21: &str = "qwen-image-2.1";
 /// `--llm`, the FLUX.2 VAE. Needs stable-diffusion.cpp with leejet/stable-diffusion.cpp#2565
 /// (2026-12-10), which added its reference images (edits) and its own latent normalization.
 pub const IDEOGRAM_46: &str = "ideogram-4.6";
+/// Krea 2 Turbo and its fine-tunes (e.g. jimmycarter/krea2-turbo-bbox), added from Hugging Face:
+/// Qwen3-VL-4B as `--llm`, the Wan 2.1 VAE (stable-diffusion.cpp docs/models/krea2.md). New
+/// images only: its edits need community LoRAs.
+pub const KREA_2: &str = "krea-2";
 
 /// How a model is prompted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -62,6 +66,8 @@ pub enum PromptStyle {
     Qwen,
     /// Ideogram 4.6's JSON instruction captions for edits (ideogram.rs).
     Ideogram,
+    /// The prompt as written (Krea 2: prose, or its own layout language).
+    Plain,
 }
 
 /// Where the text encoder's weights live. Compute always runs on the selected GPU except
@@ -165,6 +171,10 @@ pub enum Schedule {
     /// Qwen-Image 2.1, the same as the model's scheduler_config.json: shift by image size
     /// (base 0.5, max 0.9 at 8192 tokens), terminal shift 0.02 (runtime/denoiser.hpp).
     QwenBase { steps: u32 },
+    /// Krea 2 Turbo: `steps` evenly spaced from 1 to 1/steps, then 0, with the fixed time shift
+    /// `mu` (diffusers Krea2Pipeline with `is_distilled`: 8 steps, mu 1.15, no CFG). Sent as
+    /// sigmas: the engine's own spacing for Krea 2 runs down to t=0 instead.
+    FlowShift { steps: u32, mu: f64 },
     /// Ideogram 4.6 dev: a logit-normal schedule whose mean moves with the image size
     /// (`mean = mu + alpha * ln(pixels / 512²)`), no CFG. Official preset V4_6_TURBO_12:
     /// 12 steps, mu 1.25, std 2.25, alpha 0.25 (ideogram-oss/ideogram4.6 sampler_configs.py).
@@ -230,6 +240,23 @@ impl RecommendedSettings {
             ..Self::default()
         }
     }
+
+    /// Krea 2 Turbo: 8 steps without CFG; sizes in multiples of 16 (VAE 8 × patch 2). Trained at
+    /// about 1536² pixels in any aspect (jimmycarter/krea2-turbo-bbox PROMPTING.md §7), so
+    /// Quality is native and Fast 1 MP. No reference images.
+    pub fn krea_2() -> Self {
+        Self {
+            schedule: Schedule::FlowShift { steps: 8, mu: 1.15 },
+            prompt_style: PromptStyle::Plain,
+            area_fast: 1024 * 1024,
+            area_balanced: 1280 * 1280,
+            area_quality: 1536 * 1536,
+            align: 16,
+            max_side: 3072,
+            max_references: 0,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +268,12 @@ pub struct ProfileCapabilities {
     pub inpaint: bool,
     pub outpaint: bool,
     pub alpha: bool,
+}
+
+impl ProfileCapabilities {
+    pub fn text_to_image_only() -> Self {
+        Self { text_to_image: true, edit: false, multi_reference: false, inpaint: false, outpaint: false, alpha: false }
+    }
 }
 
 impl Default for ProfileCapabilities {
@@ -737,6 +770,10 @@ impl AppConfig {
             if p.model == IDEOGRAM_46 {
                 p.recommended_settings = RecommendedSettings::ideogram_46();
                 p.capabilities = ProfileCapabilities { alpha: false, ..Default::default() };
+            }
+            if p.model == KREA_2 {
+                p.recommended_settings = RecommendedSettings::krea_2();
+                p.capabilities = ProfileCapabilities::text_to_image_only();
             }
         }
         let mut official = ModelProfile::official(&self.sdcpp_dir, self.preset());
@@ -1307,6 +1344,13 @@ mod tests {
         assert!(c.uses_improved_vae());
         c.use_improved_vae();
         assert_eq!(c.profile().vae, vae);
+        // Krea 2: its settings and new images only, whatever the saved file says.
+        c.profiles = vec![ModelProfile { id: "hf-k".into(), model: KREA_2.into(), vae: vae.clone(), ..ModelProfile::official(&c.sdcpp_dir, c.preset()) }];
+        c.normalize();
+        assert_eq!(c.profile().recommended_settings, RecommendedSettings::krea_2());
+        assert!(!c.profile().capabilities.edit && c.profile().capabilities.text_to_image);
+        c.use_improved_vae();
+        assert_eq!(c.profile().vae, vae, "no Qwen VAE on Krea");
     }
 
     #[test]

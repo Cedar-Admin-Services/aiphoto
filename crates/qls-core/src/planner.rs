@@ -785,7 +785,7 @@ impl crate::config::Schedule {
     pub fn steps(&self) -> u32 {
         match self {
             Self::QwenTurbo => TURBO_STEPS,
-            Self::QwenBase { steps } | Self::LogitNormal { steps, .. } => *steps,
+            Self::QwenBase { steps } | Self::FlowShift { steps, .. } | Self::LogitNormal { steps, .. } => *steps,
         }
     }
 
@@ -794,7 +794,7 @@ impl crate::config::Schedule {
     /// `logit_normal` scheduler runs 4.6's values (leejet/stable-diffusion.cpp#2565).
     pub fn engine_scheduler(&self) -> Option<&'static str> {
         match self {
-            Self::QwenTurbo | Self::QwenBase { .. } => None,
+            Self::QwenTurbo | Self::QwenBase { .. } | Self::FlowShift { .. } => None,
             Self::LogitNormal { .. } => Some("logit_normal"),
         }
     }
@@ -802,7 +802,7 @@ impl crate::config::Schedule {
     /// The sigmas are sent to sd-server: Turbo's fixed ones. The others are the engine's own
     /// (named by [`Self::engine_scheduler`], or its default for the model).
     pub fn sends_sigmas(&self) -> bool {
-        matches!(self, Self::QwenTurbo)
+        matches!(self, Self::QwenTurbo | Self::FlowShift { .. })
     }
 
     /// The sigmas of an image of `size`, `steps() + 1` values: Turbo's are sent to sd-server.
@@ -814,6 +814,14 @@ impl crate::config::Schedule {
             Self::QwenTurbo => TURBO_SIGMAS.to_vec(),
             // Not sent: the engine's resolution-shifted schedule.
             Self::QwenBase { .. } => Vec::new(),
+            Self::FlowShift { steps, mu } => {
+                let n = steps.max(1);
+                let shift = |t: f64| mu.exp() / (mu.exp() + (1.0 / t - 1.0));
+                (0..n)
+                    .map(|i| shift(1.0 - i as f64 * (1.0 - 1.0 / n as f64) / (n - 1).max(1) as f64) as f32)
+                    .chain([0.0])
+                    .collect()
+            }
             Self::LogitNormal {
                 steps,
                 mu,
@@ -1642,6 +1650,15 @@ mod tests {
                 assert_eq!(p.custom_sigmas, TURBO_SIGMAS.to_vec());
             }
         }
+        // Krea 2 Turbo: diffusers' 8 steps with the fixed shift 1.15 (Krea2Pipeline, is_distilled),
+        // computed in Python; no reference images.
+        let krea = RecommendedSettings::krea_2();
+        let p = plan(&req("a lighthouse at dusk"), &inputs(&[]), &krea).unwrap();
+        assert_eq!((p.steps, p.cfg, p.scheduler.as_deref()), (8, 1.0, None));
+        let want = [1.0, 0.956724, 0.904531, 0.840349, 0.759511, 0.654567, 0.512844, 0.310901, 0.0];
+        assert!(p.custom_sigmas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5) && p.custom_sigmas.len() == 9, "{:?}", p.custom_sigmas);
+        assert_eq!((p.working.width % 16, p.working.height % 16), (0, 0));
+        assert!(plan(&req("make it night"), &inputs(&[(1200, 800)]), &krea).unwrap_err().message.contains("new images only"));
         // The base model: its 40 steps on the engine's own schedule, no CFG.
         let base = RecommendedSettings { schedule: crate::config::Schedule::QwenBase { steps: 40 }, ..rec() };
         let p = plan(&req("a lighthouse at dusk"), &inputs(&[(1200, 800)]), &base).unwrap();

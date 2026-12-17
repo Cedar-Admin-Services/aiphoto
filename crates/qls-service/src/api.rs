@@ -1918,15 +1918,30 @@ async fn models_hf_add(
     // Files without a link: the shared ones, downloaded with the model when missing (from
     // Hugging Face, checked like the official files). Ideogram 4.6 uses the same Qwen3-VL text
     // encoder, without the vision file.
+    // Krea 2 has its own: the Wan 2.1 VAE and Qwen3-VL 4B (catalog.rs).
     let ideogram = model == qls_core::config::IDEOGRAM_46;
+    let krea = model == qls_core::config::KREA_2;
+    let mut official = official;
     let mut shared = vec![];
-    if !has(Role::Vae) {
-        shared.push(catalog::official_vae(&dir));
-    }
-    if !has(Role::TextEncoder) {
-        shared.push(cfg.preset().text_encoder);
-        if !ideogram {
-            shared.push(catalog::VISION_PROJECTOR);
+    if krea {
+        official.vae = catalog::KREA2_VAE.path(&dir);
+        official.text_encoder = catalog::KREA2_TEXT_ENCODER.path(&dir);
+        official.vision_projector = None;
+        if !has(Role::Vae) {
+            shared.push(catalog::KREA2_VAE);
+        }
+        if !has(Role::TextEncoder) {
+            shared.push(catalog::KREA2_TEXT_ENCODER);
+        }
+    } else {
+        if !has(Role::Vae) {
+            shared.push(catalog::official_vae(&dir));
+        }
+        if !has(Role::TextEncoder) {
+            shared.push(cfg.preset().text_encoder);
+            if !ideogram {
+                shared.push(catalog::VISION_PROJECTOR);
+            }
         }
     }
     let mut downloads: Vec<catalog::Download> = shared.into_iter().filter(|d| !d.is_present(&dir)).collect();
@@ -2068,8 +2083,9 @@ fn add_hf_profile(engine: &qls_core::engine::Engine, job: &HfJob) -> Result<Stri
     }
     let te = file(Role::TextEncoder);
     let ideogram = job.model == IDEOGRAM_46;
+    let krea = job.model == qls_core::config::KREA_2;
     let vision = match (&te, te_vision) {
-        _ if ideogram => None,
+        _ if ideogram || krea => None,
         (Some(_), true) => None,
         _ => file(Role::VisionProjector).or_else(|| official.vision_projector.clone()),
     };
@@ -2090,6 +2106,10 @@ fn add_hf_profile(engine: &qls_core::engine::Engine, job: &HfJob) -> Result<Stri
         // Edits work too (Ideogram 4.6's reference images); no transparent output.
         profile.recommended_settings = RecommendedSettings::ideogram_46();
         profile.capabilities = ProfileCapabilities { alpha: false, ..Default::default() };
+    } else if krea {
+        // New images only (its edits need community LoRAs), Turbo's 8 steps.
+        profile.recommended_settings = RecommendedSettings::krea_2();
+        profile.capabilities = ProfileCapabilities::text_to_image_only();
     } else {
         profile.recommended_settings = RecommendedSettings { schedule: job.schedule.clone(), ..Default::default() };
     }

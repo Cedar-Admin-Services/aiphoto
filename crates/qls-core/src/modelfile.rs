@@ -275,6 +275,14 @@ fn classify(t: &[Tensor], meta: &HashMap<String, String>, file_name: &str, info:
         }
         return;
     }
+    // Krea 2: the engine detects it by its text-fusion projector (model_loader.cpp), in its
+    // own and diffusers' names.
+    if contains("text_fusion.projector") || contains("txtfusion.projector") {
+        info.role = Some(Role::Diffusion);
+        info.family = Some(crate::config::KREA_2);
+        info.problem = Some("This is Krea 2. Add it from its Hugging Face link in Settings → Models.".into());
+        return;
+    }
     if ends("txt_in.text_norm.weight") {
         info.role = Some(Role::Diffusion);
         info.compatible = true;
@@ -648,6 +656,9 @@ pub fn official_for(role: Role, preset: &Preset) -> Download {
 /// [`check`] for a file of `model` ([`crate::config::QWEN_IMAGE_21`] or [`crate::config::IDEOGRAM_46`]).
 /// Ideogram 4.6 runs on the FLUX.2 VAE (32 latent channels) and the same Qwen3-VL text encoder.
 pub fn check_for(path: &Path, role: Role, model: &str) -> Result<bool, AppError> {
+    if model == crate::config::KREA_2 {
+        return check_krea(path, role);
+    }
     if model != crate::config::IDEOGRAM_46 || role == Role::TextEncoder {
         return check(path, role);
     }
@@ -667,6 +678,22 @@ pub fn check_for(path: &Path, role: Role, model: &str) -> Result<bool, AppError>
         }
         Role::Vae => bad("not the FLUX.2 VAE Ideogram 4.6 uses"),
         _ => bad("Ideogram 4.6 has no separate vision file"),
+    }
+}
+
+/// Krea 2's files: its transformer, a VAE with Wan 2.1's 16 latent channels, and a Qwen3-VL
+/// language model (4B: hidden size 2560) as text encoder. No vision file: no edits.
+fn check_krea(path: &Path, role: Role) -> Result<bool, AppError> {
+    let info = inspect(path).map_err(|e| AppError::io("read", path, e))?;
+    let bad = |why: &str| Err(AppError::invalid(format!("{}: {why} ({}).", role.label(), path.display())));
+    match role {
+        Role::Diffusion if info.family == Some(crate::config::KREA_2) => Ok(false),
+        Role::Diffusion => bad("not a Krea 2 model"),
+        Role::Vae if info.role == Some(Role::Vae) && info.vae_latent.is_none_or(|z| z == 16) => Ok(false),
+        Role::Vae => bad("not the Wan 2.1 VAE Krea 2 uses"),
+        Role::TextEncoder if info.role == Some(Role::TextEncoder) => Ok(false),
+        Role::TextEncoder => bad("not a Qwen3-VL 4B text encoder"),
+        _ => bad("Krea 2 has no separate vision file"),
     }
 }
 
@@ -888,6 +915,21 @@ pub(crate) mod tests {
         assert!(!is_known_file(&f, 200_000, OLD_TURBO_Q4_K_FINGERPRINT), "same size, other content");
         assert!(!is_known_file(&dir.path().join("gone.gguf"), 200_000, &fp));
         assert!(!is_old_turbo_q4k(&f));
+    }
+
+    #[test]
+    fn checks_krea_2_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dit = dir.path().join("krea.safetensors");
+        write_st(&dit, &[("text_fusion.projector.weight", "BF16", &[1, 12]), ("transformer_blocks.0.attn.to_q.weight", "BF16", &[6144, 6144]), ("img_in.weight", "BF16", &[6144, 64])]);
+        let info = inspect(&dit).unwrap();
+        assert_eq!((info.role, info.family, info.compatible), (Some(Role::Diffusion), Some(crate::config::KREA_2), false));
+        assert!(info.problem.unwrap().contains("Krea 2"), "not Qwen-Image");
+        assert_eq!(check_for(&dit, Role::Diffusion, crate::config::KREA_2).unwrap(), false);
+        assert!(check_for(&dit, Role::Diffusion, crate::config::QWEN_IMAGE_21).is_err());
+        let qwen = dir.path().join("qwen.safetensors");
+        write_st(&qwen, &[("txt_in.text_norm.weight", "BF16", &[4096]), ("img_in.weight", "BF16", &[4096, 64])]);
+        assert!(check_for(&qwen, Role::Diffusion, crate::config::KREA_2).is_err());
     }
 
     #[test]

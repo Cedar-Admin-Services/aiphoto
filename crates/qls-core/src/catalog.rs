@@ -469,6 +469,37 @@ pub const VAE_ORIGINAL: Download = Download {
 /// The VAE the official files use in `sdcpp_dir`: the texture fix once it is there, else the
 /// original of an earlier install (its owner has not accepted the new one), else the texture
 /// fix to download. Updating is the user's choice, so nothing here downloads it uninvited.
+/// Krea 2's text encoder: Qwen3-VL 4B, the Q4_K_M GGUF stable-diffusion.cpp's Krea 2
+/// templates use (dgl-templates/krea2). Text only: Kokon runs no Krea 2 edits.
+pub const KREA2_TEXT_ENCODER: Download = Download {
+    id: "krea2_text_encoder",
+    label: "Qwen3-VL 4B text encoder (Krea 2)",
+    kind: FileKind::Model,
+    url: "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266/Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+    fallback_urls: &[],
+    page: "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/tree/main",
+    size: 2_497_281_664,
+    sha256: "66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a",
+    dest: "models/krea2/Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+    provides: &[],
+    engine_tag: None,
+};
+
+/// Krea 2's VAE: Wan 2.1's (stable-diffusion.cpp docs/models/krea2.md).
+pub const KREA2_VAE: Download = Download {
+    id: "krea2_vae",
+    label: "Wan 2.1 VAE (Krea 2)",
+    kind: FileKind::Model,
+    url: "https://huggingface.co/Comfy-Org/Wan-2.1/resolve/d6258323e18f14c60d37899da97ca555f3118259/split_files/vae/wan_2.1_vae.safetensors",
+    fallback_urls: &[],
+    page: "https://huggingface.co/Comfy-Org/Wan-2.1/tree/main/split_files/vae",
+    size: 253_815_318,
+    sha256: "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b",
+    dest: "models/krea2/wan_2.1_vae.safetensors",
+    provides: &[],
+    engine_tag: None,
+};
+
 pub fn official_vae(sdcpp_dir: &Path) -> Download {
     if !VAE.is_present(sdcpp_dir) && VAE_ORIGINAL.is_present(sdcpp_dir) { VAE_ORIGINAL } else { VAE }
 }

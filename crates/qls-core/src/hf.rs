@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Download, FileKind};
-use crate::config::{IDEOGRAM_46, Schedule};
+use crate::config::{IDEOGRAM_46, KREA_2, Schedule};
 use crate::error::{AppError, AppResult};
 use crate::modelfile::Role;
 
@@ -305,6 +305,9 @@ pub struct RepoInfo {
     pub gated: serde_json::Value,
     #[serde(default)]
     pub config: serde_json::Value,
+    /// The model card's tags ("krea2" on Krea 2 fine-tunes that have no pipeline file).
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub siblings: Vec<RepoFile>,
 }
@@ -563,6 +566,9 @@ pub fn plan_repo(info: &RepoInfo, dir: &Path, vram_mib: Option<u64>) -> AppResul
             schedule: Schedule::default(),
         });
     }
+    if pipeline.starts_with("Krea2") || info.tags.iter().any(|t| t == "krea2") {
+        return plan_krea(info, &short, license, vram_mib, planned, dir);
+    }
     if pipeline.starts_with("QwenImage") {
         // Qwen's own release (diffusers): the transformer, converted to GGUF. Its VAE and
         // Qwen3-VL text encoder are the shared files Kokon already uses (the texture-fix VAE,
@@ -647,6 +653,68 @@ pub fn plan_repo(info: &RepoInfo, dir: &Path, vram_mib: Option<u64>) -> AppResul
     Err(AppError::invalid(format!(
         "Kokon can't tell which files of {repo} to use. Paste the link of the model file instead (its page on Hugging Face)."
     )))
+}
+
+/// Krea 2: the Turbo transformer (diffusers layout), converted to GGUF. A fine-tune's repository
+/// holds several (jimmycarter/krea2-turbo-bbox: turbo/, raw/, EMA copies, training steps): Kokon
+/// takes `turbo/transformer`, or `transformer` in a repository named Turbo. Raw needs 50 steps
+/// with CFG, which Kokon doesn't run. The Wan 2.1 VAE and Qwen3-VL 4B are shared downloads.
+fn plan_krea(
+    info: &RepoInfo,
+    short: &str,
+    license: Option<String>,
+    vram_mib: Option<u64>,
+    planned: impl Fn(Role, &RepoFile) -> AppResult<PlannedFile>,
+    dir: &Path,
+) -> AppResult<RepoPlan> {
+    let repo = &info.id;
+    let in_folder = |folder: &str| -> Vec<&RepoFile> {
+        info.siblings
+            .iter()
+            .filter(|f| {
+                f.rfilename
+                    .strip_prefix(folder)
+                    .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".safetensors"))
+            })
+            .collect()
+    };
+    let turbo_repo = repo.to_ascii_lowercase().contains("turbo");
+    let shards = [Some("turbo/transformer/"), turbo_repo.then_some("transformer/")]
+        .into_iter()
+        .flatten()
+        .map(in_folder)
+        .find(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::invalid(format!(
+                "{repo} has no Krea 2 Turbo transformer (turbo/transformer): Kokon runs Krea 2 Turbo, 8 steps without CFG."
+            ))
+        })?;
+    let files = shards
+        .into_iter()
+        .map(|f| planned(Role::Diffusion, f))
+        .collect::<AppResult<Vec<_>>>()?;
+    let sources: Vec<PathBuf> = files.iter().map(|f| f.dest.clone()).collect();
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    let (quant, quant_args) = quantization(KREA_2, total, vram_mib);
+    let input = if sources.len() == 1 {
+        sources[0].clone()
+    } else {
+        dir.join("transformer.safetensors.index.json")
+    };
+    Ok(RepoPlan {
+        model: KREA_2.into(),
+        files,
+        convert: Some(ConvertPlan {
+            input,
+            sources,
+            output: dir.join(format!("{short}-{quant}.gguf")),
+            quant_args,
+            quant,
+        }),
+        name: short.replace(['-', '_'], " "),
+        license,
+        schedule: Schedule::default(),
+    })
 }
 
 /// The index a split model is converted from: every tensor of every shard (the engine checks
@@ -918,6 +986,37 @@ mod tests {
         let mut turbo = info.clone();
         turbo.id = "unsloth/Qwen-Image-2.1-Turbo-GGUF".into();
         assert_eq!(plan_repo(&turbo, Path::new("/m"), None).unwrap().schedule, Schedule::QwenTurbo);
+    }
+
+    #[test]
+    fn takes_the_turbo_transformer_of_a_krea_2_fine_tune() {
+        // jimmycarter/krea2-turbo-bbox: no pipeline file, a "krea2" tag, many transformers.
+        let shard = |dir: &str, i: u32, size: u64| {
+            format!(r#"{{"rfilename":"{dir}/diffusion_pytorch_model-0000{i}-of-00003.safetensors","lfs":{{"sha256":"s{i}","size":{size}}}}}"#)
+        };
+        let sizes = [9_808_000_000u64, 9_942_000_000, 5_890_000_000];
+        let mut siblings = vec![
+            r#"{"rfilename":"LICENSE.md"}"#.to_string(),
+            r#"{"rfilename":"krea2-bbox-turbo-comfy-latest.safetensors","lfs":{"sha256":"c","size":26283000000}}"#.into(),
+            r#"{"rfilename":"lora/krea2-bbox-lora-r64.safetensors","lfs":{"sha256":"l","size":469000000}}"#.into(),
+            r#"{"rfilename":"raw/transformer/diffusion_pytorch_model.safetensors","lfs":{"sha256":"r","size":25640000000}}"#.into(),
+        ];
+        for dir in ["training/epoch-5-step-26137/transformer", "turbo/ema_0.9995/transformer", "turbo/transformer"] {
+            siblings.extend((1..=3).map(|i| shard(dir, i, sizes[i as usize - 1])));
+        }
+        let json = format!(r#"{{"id":"jimmycarter/krea2-turbo-bbox","sha":"abc","config":{{}},"tags":["diffusers","krea2"],"siblings":[{}]}}"#, siblings.join(","));
+        let info: RepoInfo = serde_json::from_str(&json).unwrap();
+        let p = plan_repo(&info, Path::new("/m"), Some(16303)).unwrap();
+        assert_eq!(p.model, KREA_2);
+        let paths: Vec<&str> = p.files.iter().map(|f| f.file.path.as_str()).collect();
+        assert_eq!(paths, (1..=3).map(|i| format!("turbo/transformer/diffusion_pytorch_model-0000{i}-of-00003.safetensors")).collect::<Vec<_>>());
+        let c = p.convert.unwrap();
+        assert_eq!((c.quant.as_str(), c.output), ("Q8_0", Path::new("/m").join("krea2-turbo-bbox-Q8_0.gguf")), "13.6 GB fits 16 GB");
+        assert_eq!((p.name.as_str(), p.license), ("krea2 turbo bbox", None), "its license is not non-commercial");
+        // Raw only: Kokon runs no 50-step CFG model.
+        let raw = json.replace("turbo/transformer", "other/transformer").replace("jimmycarter/krea2-turbo-bbox", "o/krea2-raw-ft");
+        let err = plan_repo(&serde_json::from_str(&raw).unwrap(), Path::new("/m"), None).unwrap_err();
+        assert!(err.message.contains("Turbo"), "{}", err.message);
     }
 
     #[test]

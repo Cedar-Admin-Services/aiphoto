@@ -385,7 +385,7 @@
   "settings.myModelHelp": "保存在此浏览器中。切换后，第一张图片需要先加载模型，耗时更长。",
   "settings.modelDefaultHelp": "所有人的默认模型。每个人都可以在「设置 → 常规」中选择其他模型。",
   "hf.title": "从 Hugging Face 添加模型",
-  "hf.text": "粘贴模型文件（.gguf 或 .safetensors）或整个仓库的链接：Kokon 会挑选所需文件（Ideogram 4.6、Qwen-Image 2.1，或适合你 GPU 的 GGUF），下载后把 .safetensors 模型转换为 GGUF。之后所有人都可以在「设置 → 常规」中选择它。",
+  "hf.text": "粘贴模型文件（.gguf 或 .safetensors）或整个仓库的链接：Kokon 会挑选所需文件（Ideogram 4.6、Qwen-Image 2.1、Krea 2 Turbo，或适合你 GPU 的 GGUF），下载后把 .safetensors 模型转换为 GGUF。之后所有人都可以在「设置 → 常规」中选择它。",
   "hf.name": "名称",
   "hf.namePlaceholder": "我的 Qwen-Image 模型",
   "hf.diffusion": "模型或仓库链接",
