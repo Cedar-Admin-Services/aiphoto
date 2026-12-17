@@ -127,6 +127,8 @@ pub fn router(state: Arc<AppState>, lan: bool) -> Router {
         .route("/gallery/{id}/export", post(gallery_export))
         .route("/image-info", post(image_info))
         .route("/loras", get(loras_list).post(loras_add))
+        .route("/loras/hf", get(loras_hf_status).post(loras_hf_add))
+        .route("/loras/hf/cancel", post(loras_hf_cancel))
         .route("/loras/{id}", delete(loras_remove).patch(loras_update))
         .route("/luts", get(luts_list))
         .route("/luts/import", post(luts_import))
@@ -151,7 +153,9 @@ pub fn router(state: Arc<AppState>, lan: bool) -> Router {
     let uploads = Router::new()
         .route("/inputs", post(upload_input))
         .route("/provenance/check", post(check_provenance))
-        .layer(DefaultBodyLimit::max(210 * 1024 * 1024));
+        .layer(DefaultBodyLimit::max(210 * 1024 * 1024))
+        // Streamed to disk (`loras_upload` caps it): LoRAs reach 1-2 GB.
+        .merge(Router::new().route("/loras/upload", post(loras_upload)).layer(DefaultBodyLimit::disable()));
     Router::new()
         .route("/api/v1/ping", get(ping))
         .route("/api/v1/auth/session", get(web::session))
@@ -1167,16 +1171,141 @@ async fn loras_list(State(s): St) -> Json<Value> {
     Json(json!({ "items": s.engine.loras(), "dir": cfg.lora_dir(), "max_active": qls_core::lora::MAX_ACTIVE }))
 }
 
+#[derive(Deserialize)]
+struct LoraAddBody {
+    path: String,
+    /// The model (profile id) it is for; the active model when missing.
+    model: Option<String>,
+}
+
 /// Loads a LoRA file the user picked: checked against the image model, then copied into
 /// Kokon's LoRA folder (the user's file stays as it is).
-async fn loras_add(State(s): St, Json(b): Json<PathBody>) -> ApiResult<Json<Value>> {
+async fn loras_add(State(s): St, Json(b): Json<LoraAddBody>) -> ApiResult<Json<Value>> {
     let p = PathBuf::from(&b.path);
     if !p.is_absolute() || !p.is_file() {
         return Err(AppError::new(ErrorCode::InvalidInput, "Choose a LoRA file (.safetensors).").into());
     }
     let engine = s.engine.clone();
-    let entry = tokio::task::spawn_blocking(move || engine.add_lora(&p)).await.map_err(AppError::internal)??;
+    let entry = tokio::task::spawn_blocking(move || engine.add_lora(&p, b.model.as_deref(), None)).await.map_err(AppError::internal)??;
     Ok(Json(serde_json::to_value(entry).unwrap()))
+}
+
+/// Where an upload or download waits to be checked: its own folder under the LoRA folder, so the
+/// file keeps its name (the LoRA's id and name come from it). Removed once it is loaded or refused.
+fn lora_incoming(cfg: &qls_core::config::AppConfig) -> PathBuf {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    cfg.lora_dir().join("incoming").join(format!("{n:x}"))
+}
+
+/// A .safetensors file name to save as, from what the page or the link gave.
+fn lora_file_name(name: &str) -> qls_core::error::AppResult<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let stem = base.strip_suffix(".safetensors").or_else(|| base.strip_suffix(".SAFETENSORS"));
+    // Readable: the stem becomes the LoRA's name (its id is cleaned by `lora::new_id`).
+    let clean = |s: &str| s.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '-' } else { c }).take(120).collect::<String>().trim().trim_matches('.').to_string();
+    match stem.map(clean) {
+        Some(s) if !s.is_empty() => Ok(format!("{s}.safetensors")),
+        _ => Err(AppError::invalid("Kokon only loads LoRAs in .safetensors files (.ckpt, .pt and .bin files can run code when loaded).")),
+    }
+}
+
+#[derive(Deserialize)]
+struct LoraUploadQ {
+    model: String,
+}
+
+/// Largest LoRA file accepted from the page (the biggest Qwen-Image LoRAs are about 2.4 GB).
+const LORA_UPLOAD_MAX: u64 = 6 * 1024 * 1024 * 1024;
+
+/// A LoRA file sent from the page (Settings → LoRA → Attach a file, which also works in a
+/// browser): written to disk as it arrives, then checked and copied like a picked file.
+async fn loras_upload(State(s): St, Query(q): Query<LoraUploadQ>, headers: HeaderMap, body: Body) -> ApiResult<Json<Value>> {
+    use tokio::io::AsyncWriteExt;
+    let shown = headers.get("x-filename").and_then(|v| v.to_str().ok()).map(percent_decode).unwrap_or_default();
+    let file = lora_file_name(&shown)?;
+    let dir = lora_incoming(&s.engine.config());
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| AppError::io("create the LoRA folder", &dir, e))?;
+    let path = dir.join(&file);
+    let written: qls_core::error::AppResult<()> = async {
+        let mut out = tokio::fs::File::create(&path).await.map_err(|e| AppError::io("save the LoRA as", &path, e))?;
+        let mut stream = body.into_data_stream();
+        let mut total = 0u64;
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            let chunk = chunk.map_err(|e| AppError::invalid(format!("The upload stopped: {e}")))?;
+            total += chunk.len() as u64;
+            if total > LORA_UPLOAD_MAX {
+                return Err(AppError::invalid("This file is too large to be a LoRA."));
+            }
+            out.write_all(&chunk).await.map_err(|e| AppError::io("save the LoRA as", &path, e))?;
+        }
+        out.flush().await.map_err(|e| AppError::io("save the LoRA as", &path, e))
+    }
+    .await;
+    let result = match written {
+        Ok(()) => {
+            let engine = s.engine.clone();
+            let p = path.clone();
+            tokio::task::spawn_blocking(move || engine.add_lora(&p, Some(&q.model), Some(PathBuf::from(shown.trim())))).await.map_err(AppError::internal)?
+        }
+        Err(e) => Err(e),
+    };
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(Json(serde_json::to_value(result?).unwrap()))
+}
+
+#[derive(Deserialize)]
+struct LoraHfBody {
+    link: String,
+    model: String,
+}
+
+async fn loras_hf_status(State(s): St) -> Json<Value> {
+    let add = s.engine.lora_add.lock().unwrap().clone();
+    let install = add.running.then(|| s.engine.installer.status());
+    Json(json!({ "add": add, "install": install }))
+}
+
+/// Downloads a LoRA from a Hugging Face file link for one model (Settings → LoRA), with the
+/// installer (resumed, checked against the SHA-256 Hugging Face gives), then loads it.
+async fn loras_hf_add(State(s): St, Json(b): Json<LoraHfBody>) -> ApiResult<Json<Value>> {
+    if s.engine.installer.is_running() || s.engine.hf_add.lock().unwrap().running || s.engine.lora_add.lock().unwrap().running {
+        return Err(AppError::invalid("Another download is running. Try again when it has finished.").into());
+    }
+    let cfg = s.engine.config();
+    if !cfg.profiles.iter().any(|p| p.id == b.model) {
+        return Err(AppError::new(ErrorCode::NotFound, "This model is no longer installed.").into());
+    }
+    use qls_core::hf::{self, HfFile};
+    let file = HfFile::parse(&b.link)?;
+    let name = lora_file_name(&file.file_name())?;
+    let (size, sha256) = hf::file_meta(&file).await?;
+    let dir = lora_incoming(&cfg);
+    let dest = dir.join(&name);
+    let download = file.download_to(&dest, &format!("LoRA: {}", file.file_name()), size, &sha256);
+    *s.engine.lora_add.lock().unwrap() = qls_core::lora::AddStatus { running: true, name: file.file_name(), model: b.model.clone(), ..Default::default() };
+    let engine = s.engine.clone();
+    let page = file.page();
+    let on_finish = Box::new(move |complete: bool| {
+        std::thread::spawn(move || {
+            let result = if complete { engine.add_lora(&dest, Some(&b.model), Some(PathBuf::from(page))).map(|e| e.id) } else { Err(AppError::invalid("Stopped.")) };
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut st = engine.lora_add.lock().unwrap();
+            st.running = false;
+            match result {
+                Ok(id) => st.added = Some(id),
+                Err(e) => st.error = Some(e.message),
+            }
+        });
+    });
+    s.engine.installer.start(cfg.sdcpp_dir.clone(), "lora", vec![download], on_finish)?;
+    Ok(loras_hf_status(State(s)).await)
+}
+
+async fn loras_hf_cancel(State(s): St) -> Json<Value> {
+    if s.engine.lora_add.lock().unwrap().running {
+        s.engine.installer.cancel();
+    }
+    loras_hf_status(State(s)).await
 }
 
 async fn loras_update(State(s): St, AxPath(id): AxPath<String>, Json(b): Json<LoraPatch>) -> ApiResult<Json<Value>> {

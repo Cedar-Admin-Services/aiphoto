@@ -10,7 +10,7 @@ import { inBrowser, isNarrow } from "./platform";
 import { useSyncExternalStore } from "react";
 import { markFresh } from "../components/Cocoon";
 import { api, ApiError, currentUser, isAdmin, setMyModel, setPrivateInputs, subscribe, urls } from "./api";
-import { activeLoras, buildRequest, composing, emptyComposer, goneVersions, imageName, isGenericName, macEngineDefaultDue, needsPrompt, newKey, pageOutdated, persistentAdvanced, refFromGen, refFromInput, resultsArrived, reviewRequest, sendable, stageFitsPreview, starPromptDue, timelineLinks, typedWords, undoTarget, versionLabels, wantsPromptReview, type CompareMode, type Composer, type Ref } from "./logic";
+import { activeLoras, modelLoras, buildRequest, composing, emptyComposer, goneVersions, imageName, isGenericName, macEngineDefaultDue, needsPrompt, newKey, pageOutdated, persistentAdvanced, refFromGen, refFromInput, resultsArrived, reviewRequest, sendable, stageFitsPreview, starPromptDue, timelineLinks, typedWords, undoTarget, versionLabels, wantsPromptReview, type CompareMode, type Composer, type Ref } from "./logic";
 import { keepLabsIn, labsChanged, labSources, loadLab, type LabStore } from "./layerDoc";
 import type { AppErrorBody, GenerationRecord, GenerationRequest, InputRecord, JobView, LoraItem, MacBenchState, ServerState, StatusResponse } from "./types";
 
@@ -510,6 +510,9 @@ let state: State = {
 };
 
 const listeners = new Set<() => void>();
+
+/** The model new images are made with: this account's choice, else the shared default. */
+export const currentModel = (s: State) => s.model || s.status?.profile.id || "";
 
 /** Chooses this account's model (a profile id; "" = the shared default), from the composer or Settings. */
 export function chooseModel(id: string) {
@@ -1329,7 +1332,7 @@ export async function submitComposer() {
   if (wantsPromptReview(composer)) return startPromptReview();
   const target = composing(composer) ? undefined : composer.refs[0]?.source;
   const parent = target?.startsWith("gen:") ? target.slice(4) : null;
-  const req: GenerationRequest = { ...buildRequest(composer, parent), loras: activeLoras(composer, s.loras) };
+  const req: GenerationRequest = { ...buildRequest(composer, parent), loras: activeLoras(composer, modelLoras(s.loras, currentModel(s))) };
   // Made from the layers lab: a step, out of the gallery (only the image saved from the lab shows).
   if (s.overlay === "layers" || isLabStep(target)) req.hidden = true;
   if (!typedWords(s.composer) && needsPrompt(s.composer)) {

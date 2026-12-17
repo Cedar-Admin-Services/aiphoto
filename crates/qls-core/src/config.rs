@@ -552,17 +552,25 @@ pub struct LoraEntry {
     /// What the copy changed (split layers, alpha).
     pub notes: Vec<String>,
     pub added_at: String,
+    /// The model (profile id) it was checked against and is offered with. None: loaded before
+    /// LoRAs had a model, offered with every model as before.
+    pub model: Option<String>,
 }
 
 impl Default for LoraEntry {
     fn default() -> Self {
-        Self { id: String::new(), name: String::new(), source: PathBuf::new(), weight: 1.0, trigger_words: String::new(), on_by_default: false, size: 0, warning: None, notes: vec![], added_at: String::new() }
+        Self { id: String::new(), name: String::new(), source: PathBuf::new(), weight: 1.0, trigger_words: String::new(), on_by_default: false, size: 0, warning: None, notes: vec![], added_at: String::new(), model: None }
     }
 }
 
 impl LoraEntry {
     pub fn file_name(&self) -> String {
         format!("{}.safetensors", self.id)
+    }
+
+    /// Offered with the model `profile` (its own model, or any for a LoRA loaded before LoRAs had one).
+    pub fn fits(&self, profile: &str) -> bool {
+        self.model.as_deref().is_none_or(|m| m == profile)
     }
 }
 

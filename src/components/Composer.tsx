@@ -1,12 +1,12 @@
 import { ArrowUp, Box, Brush, Check, ChevronDown, Expand, Eye, FolderOpen, Gauge, ImagePlus, Layers, Lightbulb, Maximize, Pencil, Settings, Settings2, SlidersHorizontal, Sparkles, Square, Undo2, WandSparkles, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, myModel, urls } from "../lib/api";
-import { activeLoras, activeOverrides, aspectLabel, buildRequest, composing, editing, expansionPixels, formatDuration, hasOutpaint, imageName, MAX_LORAS, moveRef, needsPrompt, parseRatio, toggleLora, typedWords, wantsPromptReview, withActionVerb, type Ref } from "../lib/logic";
+import { activeLoras, activeOverrides, modelLoras, aspectLabel, buildRequest, composing, editing, expansionPixels, formatDuration, hasOutpaint, imageName, MAX_LORAS, moveRef, needsPrompt, parseRatio, toggleLora, typedWords, wantsPromptReview, withActionVerb, type Ref } from "../lib/logic";
 import { native } from "../lib/native";
 import { haptic } from "../lib/haptics";
 import { inBrowser, useNarrow } from "../lib/platform";
 import {
-  addAsReference, addInputs, chooseModel, openEditor, cancelPromptReview, editShownImage, enhancerAvailable, focusPrompt, getState, itemSource, openSettings, selectedItem, sessionLabels, setProjectLoras, setState, startNewImage, submitComposer, toastError, undoEnhancedPrompt, updateComposer, useStore, type SessionItem,
+  addAsReference, addInputs, chooseModel, currentModel, openEditor, cancelPromptReview, editShownImage, enhancerAvailable, focusPrompt, getState, itemSource, openSettings, selectedItem, sessionLabels, setProjectLoras, setState, startNewImage, submitComposer, toastError, undoEnhancedPrompt, updateComposer, useStore, type SessionItem,
 } from "../lib/store";
 import type { InpaintAction, ModelProfile, Plan, Quality } from "../lib/types";
 import { AdvancedPanel } from "./Advanced";
@@ -417,7 +417,8 @@ const weightLabel = (w: number) => t("composer.percent", { percent: Math.round(w
 /** The project's LoRAs: shown once any LoRA is loaded in Settings. With one LoRA a click turns
  * it on or off; with more, a list with one switch each. */
 function LoraBadge() {
-  const all = useStore((s) => s.loras);
+  const loaded = useStore((s) => s.loras);
+  const all = modelLoras(loaded, useStore(currentModel));
   const choice = useStore((s) => s.composer.loras);
   if (all.length === 0) return null;
   const on = activeLoras({ loras: choice }, all);

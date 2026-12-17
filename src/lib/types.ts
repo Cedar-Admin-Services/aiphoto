@@ -195,6 +195,15 @@ export interface LoraItem {
   addedAt: string;
   /** Kokon's copy is still in its LoRA folder. */
   available: boolean;
+  /** The model (profile id) it was checked against and is offered with; null: loaded before
+   * LoRAs had a model, offered with every model. */
+  model: string | null;
+}
+
+/** A LoRA being downloaded from a Hugging Face link (Settings → LoRA). */
+export interface LoraHfStatus {
+  add: { running: boolean; name: string; model: string; added: string | null; error: string | null };
+  install: InstallStatus | null;
 }
 
 /** A .cube LUT in Kokon's list (the user's, most recently used first, then Kokon's presets). */

@@ -265,6 +265,8 @@ pub struct Engine {
     pub installer: Arc<crate::installer::Installer>,
     /// The last model added from Hugging Face (hf.rs).
     pub hf_add: Mutex<crate::hf::AddStatus>,
+    /// A LoRA downloaded from a Hugging Face link (Settings → LoRA).
+    pub lora_add: Mutex<lora::AddStatus>,
     /// Set to stop the model being added from Hugging Face while it converts (convert.rs).
     pub hf_stop: Arc<std::sync::atomic::AtomicBool>,
     pub mac_bench: Arc<crate::mac_bench::MacBench>,
@@ -387,6 +389,7 @@ impl Engine {
             devices: Mutex::new(None),
             installer: crate::installer::Installer::new(),
             hf_add: Mutex::new(Default::default()),
+            lora_add: Mutex::new(Default::default()),
             hf_stop: Default::default(),
             mac_bench: crate::mac_bench::MacBench::new(),
             backend_version: Mutex::new(None),
@@ -495,13 +498,18 @@ impl Engine {
         Ok(())
     }
 
-    /// Loads a LoRA file the user picked (blocking: checks it and writes Kokon's copy). Loading
-    /// the same file again refreshes the copy and keeps its settings.
-    pub fn add_lora(&self, src: &Path) -> AppResult<LoraEntry> {
+    /// Loads a LoRA file for the model `model` (the active one when None; blocking: checks it and
+    /// writes Kokon's copy). `source` is what the user knows it as when `src` is Kokon's own
+    /// temporary file (an upload, a download). Loading the same file again for the same model
+    /// refreshes the copy and keeps its settings.
+    pub fn add_lora(&self, src: &Path, model: Option<&str>, source: Option<PathBuf>) -> AppResult<LoraEntry> {
         let _lock = lora::LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = self.config();
-        let existing = cfg.loras.iter().find(|l| l.source == src);
-        let entry = lora::import(&cfg, src, existing)?;
+        let model = model.map_or_else(|| cfg.profile().id.clone(), str::to_string);
+        let source = source.unwrap_or_else(|| src.to_path_buf());
+        let existing = cfg.loras.iter().find(|l| l.source == source && l.model.as_deref() == Some(&model));
+        let mut entry = lora::import(&cfg, src, existing, &model)?;
+        entry.source = source;
         let mut list = cfg.loras.clone();
         match list.iter_mut().find(|l| l.id == entry.id) {
             Some(l) => *l = entry.clone(),
@@ -1799,7 +1807,7 @@ impl Engine {
 
     /// The LoRAs job `id` uses (see `lora::resolve`); skipped ones are noted on the job.
     fn job_loras(&self, id: &str, cfg: &AppConfig, request: &GenerationRequest, caps: &Capabilities) -> Vec<AppliedLora> {
-        let (loras, notes) = lora::resolve(cfg, request.loras.as_deref());
+        let (loras, notes) = lora::resolve(cfg, request.loras.as_deref(), &cfg.profile().id);
         let (loras, notes) = if !loras.is_empty() && !caps.img_feature("lora") {
             (Vec::new(), vec!["This inference engine can't use LoRAs (update it in Setup); made without them.".to_string()])
         } else {
@@ -2418,14 +2426,17 @@ mod tests {
         crate::modelfile::tests::write_st(&src, &[("transformer_blocks.0.attn.to_q.lora_A.weight", "BF16", &[4, 8]), ("transformer_blocks.0.attn.to_q.lora_B.weight", "BF16", &[8, 4])]);
         let e = Engine::new(cfg, dir.path()).unwrap();
 
-        let added = e.add_lora(&src).unwrap();
+        let added = e.add_lora(&src, None, None).unwrap();
         assert_eq!((added.id.as_str(), added.name.as_str(), added.weight), ("my-style", "My Style", 1.0));
+        assert_eq!(added.model.as_deref(), Some(e.config().profile().id.as_str()), "checked against the active model");
+        assert!(e.add_lora(&src, Some("no-such-model"), None).is_err());
         let copy = e.config().lora_dir().join("my-style.safetensors");
         assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&src).unwrap());
         e.update_lora("my-style", LoraPatch { weight: Some(0.75), trigger_words: Some(" grainscape ".into()), on_by_default: Some(true), ..Default::default() }).unwrap();
         assert!(e.update_lora("my-style", LoraPatch { weight: Some(3.0), ..Default::default() }).is_err());
         // Loading the same file again keeps its settings.
-        assert_eq!(e.add_lora(&src).unwrap().weight, 0.75);
+        assert_eq!(e.add_lora(&src, None, None).unwrap().weight, 0.75);
+        assert_eq!(e.loras().len(), 1);
 
         // Settings saved from an older copy of the config keep the list.
         let mut stale = e.config();

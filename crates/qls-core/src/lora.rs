@@ -160,18 +160,23 @@ pub struct LoraCheck {
 /// Checks a LoRA against the diffusion model's tensor shapes (`modelfile::diffusion_tensor_shapes`).
 /// Errors explain why Kokon can't use the file.
 pub fn check(lora: &Path, model: &HashMap<String, Vec<u64>>) -> AppResult<LoraCheck> {
+    check_for(lora, model, "Qwen-Image 2.1")
+}
+
+/// [`check`] against the model named `name` (in the errors).
+pub fn check_for(lora: &Path, model: &HashMap<String, Vec<u64>>, name: &str) -> AppResult<LoraCheck> {
     let ext = lora.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if ext != "safetensors" {
         return Err(AppError::invalid("Kokon only loads LoRAs in .safetensors files (.ckpt, .pt and .bin files can run code when loaded)."));
     }
     let st = read_header(lora)?;
-    check_header(&st, model)
+    check_header(&st, model, name)
 }
 
 /// Down shape, up shape, and whether the module has other (LyCORIS / diff) parts.
 type ModuleParts<'a> = (Option<&'a [u64]>, Option<&'a [u64]>, bool);
 
-fn check_header(st: &StFile, model: &HashMap<String, Vec<u64>>) -> AppResult<LoraCheck> {
+fn check_header(st: &StFile, model: &HashMap<String, Vec<u64>>, model_name: &str) -> AppResult<LoraCheck> {
     let mut modules: HashMap<&str, ModuleParts> = HashMap::new();
     let mut text_encoder = 0usize;
     for t in &st.tensors {
@@ -244,9 +249,9 @@ fn check_header(st: &StFile, model: &HashMap<String, Vec<u64>>) -> AppResult<Lor
     check.peft_alpha = peft_only_alpha(st);
     if check.matched == 0 {
         let why = if wrong_shape > 0 {
-            "This LoRA was made for another model (its layers have other sizes, e.g. Qwen-Image 1.x, 2512 or Edit). On Qwen-Image 2.1 it would do nothing."
+            format!("This LoRA was made for another model (its layers have other sizes, e.g. another version of the same model). On {model_name} it would do nothing.")
         } else {
-            "None of this LoRA's layers exist in the model Kokon runs (Qwen-Image 2.1), so it would do nothing. It was made for another model."
+            format!("None of this LoRA's layers exist in {model_name}, so it would do nothing. It was made for another model.")
         };
         return Err(AppError::invalid(why));
     }
@@ -354,6 +359,19 @@ fn rewrite(src: &Path, st: &StFile, tmp: &Path, alpha: Option<f32>, fused: &dyn 
     out.into_inner().map_err(|e| io(e.into_error()))?.sync_all().map_err(io)
 }
 
+/// A LoRA being downloaded from a Hugging Face link (Settings → LoRA).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AddStatus {
+    pub running: bool,
+    /// The file's name.
+    pub name: String,
+    /// The model (profile id) it is for.
+    pub model: String,
+    /// The LoRA's id once it is loaded.
+    pub added: Option<String>,
+    pub error: Option<String>,
+}
+
 /// A free id (= file stem in the LoRA folder) for a file named `stem`.
 pub fn new_id(stem: &str, taken: &HashSet<String>, dir: &Path) -> String {
     let base = crate::paths::sanitize_file_stem(stem);
@@ -365,14 +383,15 @@ pub fn new_id(stem: &str, taken: &HashSet<String>, dir: &Path) -> String {
     (2..).map(|i| format!("{base}-{i}")).find(|id| free(id)).unwrap()
 }
 
-/// Checks `src` against the active model, writes the copy and returns the new entry (not yet in
-/// the config). `existing` replaces an entry for the same file, keeping its settings.
-pub fn import(cfg: &AppConfig, src: &Path, existing: Option<&LoraEntry>) -> AppResult<LoraEntry> {
-    let model_path = &cfg.profile().diffusion_model;
+/// Checks `src` against the model `profile`, writes the copy and returns the new entry (not yet
+/// in the config). `existing` replaces an entry for the same file, keeping its settings.
+pub fn import(cfg: &AppConfig, src: &Path, existing: Option<&LoraEntry>, profile: &str) -> AppResult<LoraEntry> {
+    let p = cfg.profiles.iter().find(|p| p.id == profile).ok_or_else(|| AppError::new(ErrorCode::NotFound, "This model is no longer installed."))?;
+    let model_path = &p.diffusion_model;
     let model = crate::modelfile::diffusion_tensor_shapes(model_path).map_err(|e| {
         AppError::new(ErrorCode::InvalidInput, "Kokon needs its image model to check a LoRA, and couldn't read it.").detail(format!("{}: {e}", model_path.display())).suggest("Finish the setup in Settings → Models first.")
     })?;
-    let checked = check(src, &model)?;
+    let checked = check_for(src, &model, &p.display_name)?;
     let dir = cfg.lora_dir();
     std::fs::create_dir_all(&dir).map_err(|e| AppError::io("create the LoRA folder", &dir, e))?;
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -398,6 +417,7 @@ pub fn import(cfg: &AppConfig, src: &Path, existing: Option<&LoraEntry>) -> AppR
         warning: checked.warning,
         notes,
         added_at: crate::store::now_rfc3339(),
+        model: Some(profile.to_string()),
         ..base
     })
 }
@@ -417,7 +437,7 @@ pub struct AppliedLora {
 /// 2026-10-20: no catalog of LoRAs with a clear purpose that an agent could pick). "On by
 /// default" is applied by the app, which always sends its list. Also returns notes for the ones
 /// skipped.
-pub fn resolve(cfg: &AppConfig, requested: Option<&[String]>) -> (Vec<AppliedLora>, Vec<String>) {
+pub fn resolve(cfg: &AppConfig, requested: Option<&[String]>, profile: &str) -> (Vec<AppliedLora>, Vec<String>) {
     let mut notes = Vec::new();
     let chosen: Vec<&LoraEntry> = match requested {
         None => Vec::new(),
@@ -438,7 +458,10 @@ pub fn resolve(cfg: &AppConfig, requested: Option<&[String]>) -> (Vec<AppliedLor
     let dir = cfg.lora_dir();
     let mut applied = Vec::new();
     for l in chosen {
-        if !dir.join(l.file_name()).is_file() {
+        if !l.fits(profile) {
+            let model = cfg.profiles.iter().find(|p| Some(&p.id) == l.model.as_ref()).map_or("another model", |p| p.display_name.as_str());
+            notes.push(format!("The LoRA \"{}\" is for {model}; made without it.", l.name));
+        } else if !dir.join(l.file_name()).is_file() {
             notes.push(format!("The LoRA \"{}\" is missing from Kokon's LoRA folder; load it again in Settings → LoRA.", l.name));
         } else if applied.len() == MAX_ACTIVE {
             notes.push(format!("At most {MAX_ACTIVE} LoRAs at once; made without \"{}\".", l.name));
@@ -621,15 +644,21 @@ mod tests {
             std::fs::write(cfg.lora_dir().join(format!("{id}.safetensors")), b"x").unwrap();
         }
         // MCP / API requests name no LoRAs: none, whatever is on by default in the app.
-        assert_eq!(resolve(&cfg, None), (vec![], vec![]));
-        let (on, notes) = resolve(&cfg, Some(&["gone".into(), "film".into()]));
+        assert_eq!(resolve(&cfg, None, "p"), (vec![], vec![]));
+        let (on, notes) = resolve(&cfg, Some(&["gone".into(), "film".into()]), "p");
         assert_eq!(on.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["film"]);
         assert!(notes[0].contains("\"GONE\" is missing"));
-        let (on, notes) = resolve(&cfg, Some(&["Angles".into(), "film".into(), "film".into(), "nope".into()]));
+        let (on, notes) = resolve(&cfg, Some(&["Angles".into(), "film".into(), "film".into(), "nope".into()]), "p");
         assert_eq!(on.iter().map(|l| (l.id.as_str(), l.weight)).collect::<Vec<_>>(), [("angles", 1.0), ("film", 0.7)]);
         assert_eq!(notes, ["The LoRA \"nope\" isn't loaded in Settings → LoRA; made without it."]);
-        assert!(resolve(&cfg, Some(&[])).0.is_empty());
+        assert!(resolve(&cfg, Some(&[]), "p").0.is_empty());
         assert_eq!(request_entries(&on)[1], crate::sdcpp::LoraParam { path: "film.safetensors".into(), multiplier: 0.7 });
+        // A LoRA made for another model is skipped, with a note; one from before LoRAs had a model fits any.
+        cfg.loras[1].model = Some("other".into());
+        let (on, notes) = resolve(&cfg, Some(&["angles".into(), "film".into()]), "p");
+        assert_eq!(on.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["film"]);
+        assert_eq!(notes, ["The LoRA \"ANGLES\" is for another model; made without it."]);
+        assert_eq!(resolve(&cfg, Some(&["angles".into()]), "other").0.len(), 1);
     }
 
     #[test]
@@ -648,3 +677,4 @@ mod tests {
         assert!(!new_id("???", &HashSet::new(), dir.path()).is_empty());
     }
 }
+

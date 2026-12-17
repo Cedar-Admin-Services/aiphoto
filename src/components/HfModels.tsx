@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, KeyRound, Trash2 } from "lucide-react";
+import { Download, KeyRound, Layers, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import { t } from "../lib/i18n";
 import { formatBytes, isHfRepoLink } from "../lib/logic";
-import { toastError, toastInfo } from "../lib/store";
+import { refreshLoras, toastError, toastInfo, useStore } from "../lib/store";
 import type { HfAddStatus, InstallStatus, ModelProfile } from "../lib/types";
 
 /** Settings → Models (admins): models added from Hugging Face links, offered to every user.
  * `onChanged` reloads the model list after one is added or removed. */
-export function HfModels({ profiles, onChanged }: { profiles: ModelProfile[]; onChanged: () => void }) {
+export function HfModels({ profiles, onChanged, onLoras }: { profiles: ModelProfile[]; onChanged: () => void; onLoras: (id: string) => void }) {
+  const loras = useStore((s) => s.loras);
   const [name, setName] = useState("");
   const [diffusion, setDiffusion] = useState("");
   const [vae, setVae] = useState("");
@@ -64,6 +65,7 @@ export function HfModels({ profiles, onChanged }: { profiles: ModelProfile[]; on
 
   useEffect(() => {
     alive.current = true;
+    refreshLoras();
     api.hfStatus().then(
       (st) => {
         setHasToken(st.hasToken);
@@ -138,6 +140,9 @@ export function HfModels({ profiles, onChanged }: { profiles: ModelProfile[]; on
           {added.map((p) => (
             <li key={p.id}>
               <span className="hf-name">{p.displayName}</span>
+              <button className="btn" onClick={() => onLoras(p.id)}>
+                <Layers size={14} /> {t("hf.loras", { count: loras.filter((l) => l.model === p.id).length })}
+              </button>
               <button className="btn" disabled={busy} onClick={() => remove(p)}>
                 <Trash2 size={14} /> {t("common.remove")}
               </button>

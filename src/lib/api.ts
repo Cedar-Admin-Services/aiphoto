@@ -9,7 +9,7 @@ import type { ProjectData } from "./store";
 import type {
   HfStatus,
   GpuBackend,
-  AppConfig, AppErrorBody, GenerationRecord, GenerationRequest, HardwareReport, InputRecord, InstallStatus, JobView, LoraItem, LutEntry, MacBenchState, ModelFileInfo, ModelScan, ModelSlot, ModelsStatus, Plan,
+  AppConfig, AppErrorBody, GenerationRecord, GenerationRequest, HardwareReport, InputRecord, InstallStatus, JobView, LoraHfStatus, LoraItem, LutEntry, MacBenchState, ModelFileInfo, ModelScan, ModelSlot, ModelsStatus, Plan,
   ServiceEvent, SetupReport, StatusResponse, UpscalerItem,
 } from "./types";
 
@@ -268,7 +268,15 @@ export const api = {
   installExamples: () => call<{ projects: { title: string; generations: string[] }[] }>("/examples", { method: "POST" }),
   loras: () => call<{ items: LoraItem[]; dir: string; max_active: number }>("/loras"),
   /** Checks a LoRA file against the image model and loads Kokon's copy of it. */
-  addLora: (path: string) => call<LoraItem>("/loras", { method: "POST", body: json({ path }) }),
+  /** A file on this computer (the desktop app's file picker), for the model `model`. */
+  addLora: (path: string, model: string) => call<LoraItem>("/loras", { method: "POST", body: json({ path, model }) }),
+  /** A file sent from the page (also from a browser), for the model `model`. */
+  uploadLora: (file: File, model: string) =>
+    call<LoraItem>(`/loras/upload?model=${encodeURIComponent(model)}`, { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream", "x-filename": encodeURIComponent(file.name) } }),
+  /** Downloads a LoRA from a Hugging Face file link, for the model `model`; follow it with `loraHfStatus`. */
+  addLoraFromHf: (link: string, model: string) => call<LoraHfStatus>("/loras/hf", { method: "POST", body: json({ link, model }) }),
+  loraHfStatus: () => call<LoraHfStatus>("/loras/hf"),
+  cancelLoraHf: () => call<LoraHfStatus>("/loras/hf/cancel", { method: "POST" }),
   updateLora: (id: string, patch: Partial<Pick<LoraItem, "name" | "weight" | "triggerWords" | "onByDefault">>) =>
     call<LoraItem>(`/loras/${encodeURIComponent(id)}`, { method: "PATCH", body: json(patch) }),
   /** Removes the LoRA and Kokon's copy (the user's file stays). */

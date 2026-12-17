@@ -238,6 +238,8 @@ export function Settings() {
     return initial && TABS.includes(initial) ? initial : "general";
   });
   useEffect(() => setState({ settingsTab: null }), []);
+  // The model whose LoRAs to show, from its button in Settings → Models.
+  const [loraFocus, setLoraFocus] = useState<string>();
   const [cfg, setCfg] = useState<AppConfig | null>(null);
   // Opened on a section (e.g. Prompt+ instructions, from the Prompt+ menu): scrolled to once it is drawn.
   const focus = useRef(getState().settingsFocus);
@@ -561,7 +563,14 @@ export function Settings() {
                 <span className="muted">{t("settings.modelNamed", { name: profile.displayName })}</span>
               )}
               {cfg.profiles.length > 1 && <span className="muted">{t("settings.modelDefaultHelp")}</span>}
-              <HfModels profiles={cfg.profiles} onChanged={reloadProfiles} />
+              <HfModels
+                profiles={cfg.profiles}
+                onChanged={reloadProfiles}
+                onLoras={(id) => {
+                  setLoraFocus(id);
+                  setTab("lora");
+                }}
+              />
               <UpscalerControls
                 model={cfg.upscalerModel}
                 blend={cfg.upscaleBlend}
@@ -731,7 +740,7 @@ export function Settings() {
             </>
           )}
 
-          {tab === "lora" && <LoraSettings />}
+          {tab === "lora" && <LoraSettings focus={loraFocus} />}
           {tab === "diagnostics" && <Diagnostics />}
           {/* On a phone Save sits at the foot of the page (the tabs scroll sideways). */}
           {admin && (tab === "general" || tab === "models" || tab === "performance") && (

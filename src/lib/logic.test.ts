@@ -11,7 +11,7 @@ import {
   whatsNewDue,
   macBenchProgress,
   dayGroup, isGenericName, placeInCanvas, projectTitle, typedWords, withActionVerb,
-  activeLoras, activeOverrides, buildRequest, composing, editing, reviewRequest, sendable, wantsPromptReview, toggleLora, MAX_LORAS, jobPercent, compareBase, composerFromRecord, diffPixels, emptyComposer, expansionPixels, expansionPreset, jobLabel, jobSecondsLeft, lutInfo, moveRef, needsPrompt, normalizeQuality, persistentAdvanced, pipelineSummary,
+  activeLoras, modelLoras, activeOverrides, buildRequest, composing, editing, reviewRequest, sendable, wantsPromptReview, toggleLora, MAX_LORAS, jobPercent, compareBase, composerFromRecord, diffPixels, emptyComposer, expansionPixels, expansionPreset, jobLabel, jobSecondsLeft, lutInfo, moveRef, needsPrompt, normalizeQuality, persistentAdvanced, pipelineSummary,
   planPipeline, remainingSeconds, sizeForWidth, timeAgo, upscaleRequest, upscaleTargets, versionLabels, type JobClock, type Ref,
   neighbourAfterRemoval, pageOutdated, previewIndex, starPromptDue, STAR_PROMPT_AFTER, formatBytes, isHfRepoLink, formatDuration, installItemShort, installItemText, installProgress, installStep, installTimeLeft, timelineLinks, undoTarget, aspectLabel, parseRatio, sizeForRatio, sizeForLongSide, expandToRatio, expandToSize, arcLayout,
   goneVersions, resultsArrived, moreLikeThisRequest, MORE_LIKE_THIS, PREVIEW_SIDE, stageFitsPreview, viewerWantsFull,
@@ -239,6 +239,14 @@ describe("LoRA", () => {
     expect(activeLoras({ loras: null }, all)).toEqual(["film"]);
     expect(activeLoras({ loras: [] }, all)).toEqual([]);
     expect(activeLoras({ loras: ["angles", "removed", "gone"] }, all)).toEqual(["angles"]);
+  });
+  it("each model offers its own LoRAs, and those from before LoRAs had a model", () => {
+    const m = (id: string, model: string | null) => ({ ...l(id, true), model }) as LoraItem;
+    const mixed = [m("qwen-style", "qwen"), m("krea-style", "krea"), m("old", null)];
+    expect(modelLoras(mixed, "krea").map((x) => x.id)).toEqual(["krea-style", "old"]);
+    // A project's choice keeps other models' LoRAs, but a job only gets this model's.
+    expect(activeLoras({ loras: ["qwen-style", "krea-style"] }, modelLoras(mixed, "krea"))).toEqual(["krea-style"]);
+    expect(activeLoras({ loras: null }, modelLoras(mixed, "qwen"))).toEqual(["qwen-style", "old"]);
   });
   it("switches one on or off, at most MAX_LORAS", () => {
     expect(toggleLora({ loras: null }, all, "film")).toEqual([]);

@@ -355,6 +355,8 @@ pub fn browser_allowed(method: &str, path: &str) -> bool {
         ("GET" | "POST", ["users"]) | ("PATCH" | "DELETE", ["users", _]) => true,
         ("POST", ["account", "password"]) => true,
         ("PATCH", ["gallery", _] | ["loras", _]) => true,
+        // LoRAs come as a file sent from the page or a Hugging Face link, never a server path.
+        ("POST", ["loras", "upload"] | ["loras", "hf"] | ["loras", "hf", "cancel"]) | ("GET", ["loras", "hf"]) => true,
         ("DELETE", ["gallery", _] | ["loras", _] | ["luts", _] | ["setup", "legacy-upscalers"]) => true,
         _ => false,
     }
@@ -373,7 +375,7 @@ pub fn admin_only(method: &str, path: &str) -> bool {
         ("POST", ["models", ..]) | (_, ["models", "hf", ..]) => true,
         ("POST", ["upscalers", _, "download"]) => true,
         ("POST", ["backend", "stop" | "restart"]) => true,
-        ("POST", ["loras"]) | ("PATCH" | "DELETE", ["loras", _]) => true,
+        ("POST", ["loras", ..]) | ("PATCH" | "DELETE", ["loras", _]) => true,
         ("POST", ["luts", "import"]) | ("DELETE", ["luts", _]) => true,
         ("GET", ["logs" | "diagnostics"]) => true,
         (_, ["users", ..]) => true,
@@ -654,6 +656,10 @@ mod tests {
         }
         assert!(browser_allowed("POST", "/account/password") && browser_allowed("GET", "/users"));
         assert!(browser_allowed("POST", "/models/hf") && browser_allowed("DELETE", "/models/hf/hf-a") && !browser_allowed("DELETE", "/models/use"));
+        // LoRAs: sent from the page or a Hugging Face link, never a server path; admins only.
+        assert!(browser_allowed("POST", "/loras/upload") && browser_allowed("POST", "/loras/hf") && browser_allowed("GET", "/loras/hf") && browser_allowed("POST", "/loras/hf/cancel"));
+        assert!(!browser_allowed("POST", "/loras"));
+        assert!(admin_only("POST", "/loras/upload") && admin_only("POST", "/loras/hf") && !admin_only("GET", "/loras/hf"));
     }
 
     #[test]

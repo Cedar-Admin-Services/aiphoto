@@ -90,6 +90,12 @@ export const MAX_LORAS = 3;
 
 /** The LoRAs a request from this composer uses: the project's choice, else the ones on by
  * default; only loaded ones whose copy is there, at most `MAX_LORAS`. */
+/** The LoRAs offered with the model `model` (a profile id): its own, and those loaded before
+ * LoRAs had a model. A LoRA only works with the model it was made for. */
+export function modelLoras(all: LoraItem[], model: string): LoraItem[] {
+  return all.filter((l) => !l.model || !model || l.model === model);
+}
+
 export function activeLoras(c: Pick<Composer, "loras">, all: LoraItem[]): string[] {
   const usable = new Set(all.filter((l) => l.available).map((l) => l.id));
   const chosen = c.loras ?? all.filter((l) => l.onByDefault).map((l) => l.id);

@@ -1189,6 +1189,9 @@ kbd { min-width: 22px; height: 22px; padding: 0 6px; border-radius: 6px; display
 /* Settings → LoRA */
 .lora-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; }
 .lora-head { display: flex; gap: 8px; align-items: center; }
+.lora-model { flex-direction: column; align-items: stretch; gap: 10px; }
+.lora-add { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.lora-add .input { flex: 1; min-width: 220px; }
 .lora-head .input { flex: 1; font-weight: 600; }
 .lora-strength { display: flex; align-items: center; gap: 10px; }
 .lora-strength input[type="range"] { width: 180px; }
