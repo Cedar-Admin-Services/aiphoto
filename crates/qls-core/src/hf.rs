@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Download, FileKind};
-use crate::config::IDEOGRAM_46;
+use crate::config::{IDEOGRAM_46, Schedule};
 use crate::error::{AppError, AppResult};
 use crate::modelfile::Role;
 
@@ -407,6 +407,18 @@ pub struct RepoPlan {
     pub name: String,
     /// The repository's non-commercial license file, if it has one.
     pub license: Option<String>,
+    /// How it samples ([`qwen_schedule`]; Ideogram's settings are its own).
+    pub schedule: Schedule,
+}
+
+/// Qwen-Image 2.1 Turbo or the base model, from the repository's or file's name: Qwen's,
+/// unsloth's and leejet's all say "Turbo" for Turbo. The base model runs its own 40 steps.
+pub fn qwen_schedule(name: &str) -> Schedule {
+    if name.to_ascii_lowercase().contains("turbo") {
+        Schedule::QwenTurbo
+    } else {
+        Schedule::QwenBase { steps: 40 }
+    }
 }
 
 /// How a diffusion model of `bf16_bytes` (16-bit weights) is quantized: Q8_0 when that fits
@@ -548,6 +560,52 @@ pub fn plan_repo(info: &RepoInfo, dir: &Path, vram_mib: Option<u64>) -> AppResul
             convert: Some(convert),
             name: short.replace(['-', '_'], " "),
             license,
+            schedule: Schedule::default(),
+        });
+    }
+    if pipeline.starts_with("QwenImage") {
+        // Qwen's own release (diffusers): the transformer, converted to GGUF. Its VAE and
+        // Qwen3-VL text encoder are the shared files Kokon already uses (the texture-fix VAE,
+        // a GGUF encoder), so they are not downloaded again.
+        if pipeline != "QwenImage21Pipeline" {
+            return Err(AppError::invalid(format!(
+                "{repo} is {pipeline}: Kokon runs Qwen-Image 2.1 (Qwen/Qwen-Image-2.1 or Qwen/Qwen-Image-2.1-Turbo)."
+            )));
+        }
+        let files = info
+            .siblings
+            .iter()
+            .filter(|f| {
+                f.rfilename.starts_with("transformer/") && f.rfilename.ends_with(".safetensors")
+            })
+            .map(|f| planned(Role::Diffusion, f))
+            .collect::<AppResult<Vec<_>>>()?;
+        if files.is_empty() {
+            return Err(AppError::invalid(format!(
+                "{repo} does not have Qwen-Image 2.1's transformer files."
+            )));
+        }
+        let sources: Vec<PathBuf> = files.iter().map(|f| f.dest.clone()).collect();
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        let (quant, quant_args) = quantization(crate::config::QWEN_IMAGE_21, total, vram_mib);
+        let input = if sources.len() == 1 {
+            sources[0].clone()
+        } else {
+            dir.join("transformer.safetensors.index.json")
+        };
+        return Ok(RepoPlan {
+            model: crate::config::QWEN_IMAGE_21.into(),
+            files,
+            convert: Some(ConvertPlan {
+                input,
+                sources,
+                output: dir.join(format!("{short}-{quant}.gguf")),
+                quant_args,
+                quant,
+            }),
+            name: short.replace(['-', '_'], " "),
+            license,
+            schedule: qwen_schedule(&repo),
         });
     }
     // A repository of GGUF quantizations (Qwen-Image 2.1): the largest that fits the GPU.
@@ -576,12 +634,14 @@ pub fn plan_repo(info: &RepoInfo, dir: &Path, vram_mib: Option<u64>) -> AppResul
             .find(|f| lfs(f).is_some_and(|(s, _)| s <= budget))
             .unwrap_or(&ggufs[0]);
         let file = planned(Role::Diffusion, pick)?;
+        let schedule = qwen_schedule(&format!("{repo}/{}", pick.rfilename));
         return Ok(RepoPlan {
             model: crate::config::QWEN_IMAGE_21.into(),
             files: vec![file],
             convert: None,
             name: short.replace(['-', '_'], " "),
             license,
+            schedule,
         });
     }
     Err(AppError::invalid(format!(
@@ -853,6 +913,38 @@ mod tests {
         )
         .unwrap();
         assert!(plan_repo(&evil, Path::new("/m"), None).is_err());
+        // unsloth's GGUFs are Turbo; leejet's base GGUFs run the base model's schedule.
+        assert_eq!(p.schedule, Schedule::QwenBase { steps: 40 }, "o/qwen-gguf has no 'turbo': base");
+        let mut turbo = info.clone();
+        turbo.id = "unsloth/Qwen-Image-2.1-Turbo-GGUF".into();
+        assert_eq!(plan_repo(&turbo, Path::new("/m"), None).unwrap().schedule, Schedule::QwenTurbo);
+    }
+
+    #[test]
+    fn converts_qwens_own_release() {
+        // Qwen/Qwen-Image-2.1 (diffusers): two transformer shards, its own VAE and encoder.
+        let pipe = |id: &str, class: &str| -> RepoInfo {
+            serde_json::from_str(&format!(
+                r#"{{"id":"{id}","sha":"abc","config":{{"diffusers":{{"_class_name":"{class}"}}}},"siblings":[
+                {{"rfilename":"transformer/diffusion_pytorch_model-00001-of-00002.safetensors","lfs":{{"sha256":"aa","size":9970000000}}}},
+                {{"rfilename":"transformer/diffusion_pytorch_model-00002-of-00002.safetensors","lfs":{{"sha256":"bb","size":4260000000}}}},
+                {{"rfilename":"vae/diffusion_pytorch_model.safetensors","lfs":{{"sha256":"cc","size":1350000000}}}},
+                {{"rfilename":"text_encoder/model-00001-of-00004.safetensors","lfs":{{"sha256":"dd","size":4900000000}}}}]}}"#
+            ))
+            .unwrap()
+        };
+        let repo = |id: &str| pipe(id, "QwenImage21Pipeline");
+        let p = plan_repo(&repo("Qwen/Qwen-Image-2.1"), Path::new("/m"), Some(16303)).unwrap();
+        assert_eq!(p.model, crate::config::QWEN_IMAGE_21);
+        assert!(p.files.iter().all(|f| f.role == Role::Diffusion) && p.files.len() == 2, "the shared VAE and encoder are used");
+        let c = p.convert.unwrap();
+        assert_eq!((c.input, c.sources.len(), c.quant.as_str()), (Path::new("/m").join("transformer.safetensors.index.json"), 2, "Q8_0"));
+        assert_eq!(c.output, Path::new("/m").join("Qwen-Image-2.1-Q8_0.gguf"));
+        assert_eq!((p.name.as_str(), p.schedule), ("Qwen Image 2.1", Schedule::QwenBase { steps: 40 }));
+        let t = plan_repo(&repo("Qwen/Qwen-Image-2.1-Turbo"), Path::new("/m"), Some(8192)).unwrap();
+        assert_eq!((t.schedule, t.convert.unwrap().quant.as_str()), (Schedule::QwenTurbo, "Q4_K"));
+        let err = plan_repo(&pipe("Qwen/Qwen-Image-2512", "QwenImagePipeline"), Path::new("/m"), None).unwrap_err();
+        assert!(err.message.contains("Qwen-Image 2.1"), "{}", err.message);
     }
 
     #[test]

@@ -785,7 +785,7 @@ impl crate::config::Schedule {
     pub fn steps(&self) -> u32 {
         match self {
             Self::QwenTurbo => TURBO_STEPS,
-            Self::LogitNormal { steps, .. } => *steps,
+            Self::QwenBase { steps } | Self::LogitNormal { steps, .. } => *steps,
         }
     }
 
@@ -794,9 +794,15 @@ impl crate::config::Schedule {
     /// `logit_normal` scheduler runs 4.6's values (leejet/stable-diffusion.cpp#2565).
     pub fn engine_scheduler(&self) -> Option<&'static str> {
         match self {
-            Self::QwenTurbo => None,
+            Self::QwenTurbo | Self::QwenBase { .. } => None,
             Self::LogitNormal { .. } => Some("logit_normal"),
         }
+    }
+
+    /// The sigmas are sent to sd-server: Turbo's fixed ones. The others are the engine's own
+    /// (named by [`Self::engine_scheduler`], or its default for the model).
+    pub fn sends_sigmas(&self) -> bool {
+        matches!(self, Self::QwenTurbo)
     }
 
     /// The sigmas of an image of `size`, `steps() + 1` values: Turbo's are sent to sd-server.
@@ -806,6 +812,8 @@ impl crate::config::Schedule {
     pub fn sigmas(&self, size: Size) -> Vec<f32> {
         match *self {
             Self::QwenTurbo => TURBO_SIGMAS.to_vec(),
+            // Not sent: the engine's resolution-shifted schedule.
+            Self::QwenBase { .. } => Vec::new(),
             Self::LogitNormal {
                 steps,
                 mu,
@@ -1450,7 +1458,7 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
         upscaler: inputs.upscaler.clone(),
         upscale_tile: if inputs.upscale_tile > 0 { inputs.upscale_tile } else { LARGE_UPSCALE_TILE },
         upscale,
-        custom_sigmas: if quick_upscale || rec.schedule.engine_scheduler().is_some() { Vec::new() } else { rec.schedule.sigmas(working.canvas) },
+        custom_sigmas: if quick_upscale || !rec.schedule.sends_sigmas() { Vec::new() } else { rec.schedule.sigmas(working.canvas) },
         scheduler: rec.schedule.engine_scheduler().filter(|_| !quick_upscale).map(Into::into),
         prompt_style: rec.prompt_style,
         vae_tile,
@@ -1634,6 +1642,10 @@ mod tests {
                 assert_eq!(p.custom_sigmas, TURBO_SIGMAS.to_vec());
             }
         }
+        // The base model: its 40 steps on the engine's own schedule, no CFG.
+        let base = RecommendedSettings { schedule: crate::config::Schedule::QwenBase { steps: 40 }, ..rec() };
+        let p = plan(&req("a lighthouse at dusk"), &inputs(&[(1200, 800)]), &base).unwrap();
+        assert_eq!((p.steps, p.cfg, p.custom_sigmas.len(), p.scheduler.as_deref()), (40, 1.0, 0, None));
         let r = req("a lighthouse at dusk");
         assert_eq!(plan(&GenerationRequest { quality: Quality::Fast, ..r }, &inputs(&[]), &rec()).unwrap().working, Size::new(1024, 1024), "Fast = ~1 MP");
         // Older clients' quality names still load.

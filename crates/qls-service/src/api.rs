@@ -1786,6 +1786,7 @@ struct HfJob {
     files: Vec<(Role, PathBuf)>,
     convert: Option<qls_core::hf::ConvertPlan>,
     links: Vec<String>,
+    schedule: qls_core::config::Schedule,
 }
 
 /// Downloads a model from Hugging Face links (hf.rs) and, once every file is there, converted
@@ -1813,7 +1814,7 @@ async fn models_hf_add(
             .filter(|l| !l.is_empty())
             .map(str::to_string)
     };
-    let (model, files, convert, license, links) =
+    let (model, files, convert, license, links, schedule) =
         if let Some((repo, revision)) = hf::parse_repo_link(&b.diffusion) {
             // A repository: Kokon picks its files.
             let info = hf::repo_info(&repo, &revision).await?;
@@ -1836,6 +1837,7 @@ async fn models_hf_add(
                 plan.convert,
                 plan.license,
                 vec![b.diffusion.trim().to_string()],
+                plan.schedule,
             )
         } else {
             let mut files: Vec<PlannedFile> = Vec::new();
@@ -1886,12 +1888,14 @@ async fn models_hf_add(
                         quant,
                     }
                 });
+            let schedule = hf::qwen_schedule(&b.diffusion);
             (
                 qls_core::config::QWEN_IMAGE_21.to_string(),
                 files,
                 convert,
                 None,
                 links,
+                schedule,
             )
         };
     if name.is_empty() || name.chars().count() > 80 {
@@ -1950,6 +1954,7 @@ async fn models_hf_add(
         files: files.iter().map(|f| (f.role, f.dest.clone())).collect(),
         convert,
         links,
+        schedule,
     };
     // On its own thread: the conversion takes minutes and must not hold the installer's task.
     let on_finish = Box::new(move |complete: bool| {
@@ -2085,6 +2090,8 @@ fn add_hf_profile(engine: &qls_core::engine::Engine, job: &HfJob) -> Result<Stri
         // Edits work too (Ideogram 4.6's reference images); no transparent output.
         profile.recommended_settings = RecommendedSettings::ideogram_46();
         profile.capabilities = ProfileCapabilities { alpha: false, ..Default::default() };
+    } else {
+        profile.recommended_settings = RecommendedSettings { schedule: job.schedule.clone(), ..Default::default() };
     }
     let mut c = engine.config();
     c.profiles.push(profile);

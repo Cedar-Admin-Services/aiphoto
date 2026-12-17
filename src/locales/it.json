@@ -391,7 +391,7 @@
   "settings.myModelHelp": "Salvato in questo browser. Dopo un cambio, la prima immagine richiede più tempo mentre il modello si carica.",
   "settings.modelDefaultHelp": "Il predefinito per tutti. Ognuno può sceglierne un altro in Impostazioni → Generali.",
   "hf.title": "Aggiungi un modello da Hugging Face",
-  "hf.text": "Incolla il link di un file del modello (.gguf o .safetensors) o di un intero repository: Kokon sceglie i file (Ideogram 4.6, o il GGUF adatto alla tua GPU), li scarica e converte in GGUF un modello .safetensors. Poi tutti possono sceglierlo in Impostazioni → Generali.",
+  "hf.text": "Incolla il link di un file del modello (.gguf o .safetensors) o di un intero repository: Kokon sceglie i file (Ideogram 4.6, Qwen-Image 2.1, o il GGUF adatto alla tua GPU), li scarica e converte in GGUF un modello .safetensors. Poi tutti possono sceglierlo in Impostazioni → Generali.",
   "hf.name": "Nome",
   "hf.namePlaceholder": "Il mio modello Qwen-Image",
   "hf.diffusion": "Link del modello o del repository",

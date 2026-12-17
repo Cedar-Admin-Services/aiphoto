@@ -160,6 +160,11 @@ pub enum Schedule {
     /// Qwen-Image 2.1 Turbo: its fixed 8 steps (`planner::TURBO_SIGMAS`).
     #[default]
     QwenTurbo,
+    /// Qwen-Image 2.1 (base): 40 steps (diffusers QwenImage21Pipeline's default, the model
+    /// card's examples), no CFG (`true_cfg_scale` 1.0). Its schedule is the engine's own for
+    /// Qwen-Image 2.1, the same as the model's scheduler_config.json: shift by image size
+    /// (base 0.5, max 0.9 at 8192 tokens), terminal shift 0.02 (runtime/denoiser.hpp).
+    QwenBase { steps: u32 },
     /// Ideogram 4.6 dev: a logit-normal schedule whose mean moves with the image size
     /// (`mean = mu + alpha * ln(pixels / 512²)`), no CFG. Official preset V4_6_TURBO_12:
     /// 12 steps, mu 1.25, std 2.25, alpha 0.25 (ideogram-oss/ideogram4.6 sampler_configs.py).
