@@ -599,8 +599,9 @@ impl Engine {
     }
 
     /// The installed engine is from another release than the catalog's (or the engine
-    /// manifest's): Setup offers the update. An engine without a release marker (built by hand,
-    /// an external server) only needs it when it cannot run the upscaler.
+    /// manifest's): Setup and What's new offer the update. An engine without a release marker
+    /// (built by hand, such as upstream stable-diffusion.cpp built with CUDA) is never replaced:
+    /// its owner updates it. Only a missing engine is offered.
     pub fn engine_update_needed(&self) -> bool {
         let cfg = self.config();
         let engines = crate::catalog::engine_downloads(cfg.gpu_backend);
@@ -608,7 +609,7 @@ impl Engine {
             return false;
         }
         let managed = engines.iter().any(|d| d.engine_tag.is_some() && d.installed_tag(&cfg.sdcpp_dir).is_some());
-        managed || !self.server.capabilities().is_some_and(|c| c.has_upscaler(crate::catalog::UPSCALER_NAME, true))
+        managed || !cfg.server_exe().is_file()
     }
 
     /// The store holding generation `id`: the gallery, or the private-mode store.
@@ -2385,6 +2386,23 @@ mod tests {
 
         e.remove_lora("my-style").unwrap();
         assert!(e.loras().is_empty() && !copy.exists() && src.exists());
+    }
+
+    #[tokio::test]
+    async fn a_hand_built_engine_is_never_offered_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let _cfg = use_config_dir(&dir.path().join("cfg"));
+        let mut cfg = AppConfig::default();
+        cfg.sdcpp_dir = dir.path().join("sdcpp");
+        cfg.normalize();
+        let (exe, engine_dir) = (cfg.server_exe(), cfg.engine_dir());
+        let e = Engine::new(cfg, dir.path()).unwrap();
+        assert!(e.engine_update_needed(), "no engine at all");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        assert!(!e.engine_update_needed(), "built by hand: no release marker");
+        std::fs::write(engine_dir.join(crate::catalog::ENGINE_MARKER), "kokon-old").unwrap();
+        assert!(e.engine_update_needed(), "an older Kokon release");
     }
 
     #[tokio::test]
