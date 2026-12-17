@@ -463,6 +463,14 @@ pub fn prepare(plan: &Plan, prompt: &str, seed: i64, images: &[LoadedImage], mas
                 req.ref_image_args = Some("resize_before_vae=false".into());
             }
             req.prompt = match &guide {
+                // Krea 2 (General Edit V2): an instruction that says where, no guide image.
+                _ if plan.prompt_style == crate::config::PromptStyle::Plain => match &guide {
+                    Some(_) => {
+                        let what = if opts.written { prompt.trim().to_string() } else { action.subject(prompt) };
+                        crate::krea2_edit::inpaint(action, &what, opts.written, crate::ideogram::position(mask_bounds(&m_content), wc.content))
+                    }
+                    None => effective_prompt(plan, prompt),
+                },
                 _ if plan.prompt_style == crate::config::PromptStyle::Ideogram => match &guide {
                     Some((_, color_name)) => {
                         let what = if opts.written { prompt.trim().to_string() } else { action.subject(prompt) };

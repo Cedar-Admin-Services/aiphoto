@@ -774,6 +774,13 @@ impl AppConfig {
             if p.model == KREA_2 {
                 p.recommended_settings = RecommendedSettings::krea_2();
                 p.capabilities = ProfileCapabilities::text_to_image_only();
+                // Its image add-ons, when installed (krea2_edit.rs): up to two images (a scene and
+                // a person, or two style images), and Qwen3-VL's vision file to see them.
+                if let Some(f) = crate::krea2_edit::files(&self.sdcpp_dir) {
+                    p.recommended_settings.max_references = 2;
+                    p.capabilities = ProfileCapabilities { outpaint: false, alpha: false, ..Default::default() };
+                    p.vision_projector = Some(f.vision);
+                }
             }
         }
         let mut official = ModelProfile::official(&self.sdcpp_dir, self.preset());
@@ -1351,6 +1358,26 @@ mod tests {
         assert!(!c.profile().capabilities.edit && c.profile().capabilities.text_to_image);
         c.use_improved_vae();
         assert_eq!(c.profile().vae, vae, "no Qwen VAE on Krea");
+    }
+
+    #[test]
+    fn krea_takes_images_once_its_add_ons_are_installed() {
+        let t = tempfile::tempdir().unwrap();
+        let mut c = AppConfig { sdcpp_dir: t.path().to_path_buf(), ..Default::default() };
+        // As the Hugging Face add makes it: no vision file.
+        c.profiles = vec![ModelProfile { id: "hf-k".into(), model: KREA_2.into(), vision_projector: None, ..ModelProfile::official(&c.sdcpp_dir, c.preset()) }];
+        c.normalize();
+        assert_eq!(c.profile().recommended_settings.max_references, 0);
+        assert!(c.profile().vision_projector.is_none());
+        let d = t.path().join(crate::krea2_edit::DIR);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(crate::krea2_edit::VISION), b"v").unwrap();
+        std::fs::write(d.join(crate::krea2_edit::AddOn::General.file()), b"l").unwrap();
+        c.normalize();
+        let p = c.profile();
+        assert_eq!(p.recommended_settings.max_references, 2);
+        assert!(p.capabilities.edit && p.capabilities.inpaint && !p.capabilities.outpaint);
+        assert_eq!(p.vision_projector.as_deref(), Some(d.join(crate::krea2_edit::VISION).as_path()));
     }
 
     #[test]

@@ -306,10 +306,20 @@ pub struct JobImage {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct JobResult {
+    /// `img_gen` jobs; a DGL job's encoded images come as `media` (read through [`Self::images`]).
     #[serde(default)]
-    pub images: Vec<JobImage>,
+    images: Vec<JobImage>,
+    #[serde(default)]
+    media: Vec<JobImage>,
     #[serde(default)]
     pub output_format: String,
+}
+
+impl JobResult {
+    /// The job's images, from an `img_gen` job or a DGL script ([`SdcppClient::submit_script`]).
+    pub fn images(self) -> Vec<JobImage> {
+        if self.images.is_empty() { self.media } else { self.images }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -497,6 +507,30 @@ impl SdcppClient {
         let r = self
             .http
             .post(format!("{}/sdcpp/v1/img_gen", self.base))
+            .header("Content-Type", "application/json")
+            .body(body)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(unavailable)?;
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap_or_default();
+        match status {
+            200 | 202 => serde_json::from_str(&text)
+                .map_err(|e| AppError::new(ErrorCode::Unsupported, "Unexpected reply from the inference server.").detail(format!("{e}: {text}"))),
+            429 => Err(AppError::new(ErrorCode::QueueFull, "The inference server queue is full.").detail(text)),
+            400 => Err(AppError::new(ErrorCode::MalformedRequest, "The inference server rejected the request.").detail(text)),
+            _ => Err(AppError::new(ErrorCode::GenerationFailed, "The inference server returned an error.").detail(format!("HTTP {status}: {text}"))),
+        }
+    }
+
+    /// A DGL script (`POST /sdcpp/v1/dgl/jobs`) followed like an `img_gen` job: same queue,
+    /// progress and job status; its encoded images arrive as the result's `media`.
+    pub async fn submit_script(&self, source: &str, inputs: serde_json::Value) -> Result<JobAccepted, AppError> {
+        let body = serde_json::to_vec(&serde_json::json!({ "source": source, "inputs": inputs })).map_err(AppError::internal)?;
+        let r = self
+            .http
+            .post(format!("{}/sdcpp/v1/dgl/jobs", self.base))
             .header("Content-Type", "application/json")
             .body(body)
             .timeout(Duration::from_secs(120))
@@ -936,7 +970,11 @@ mod tests {
             "result":{"images":[{"b64_json":"iVBORw0K","index":0}],"output_format":"png"},"started":1791295302,"status":"completed"}"#;
         let j: BackendJob = serde_json::from_str(done).unwrap();
         assert_eq!(j.status, BackendJobStatus::Completed);
-        assert_eq!(j.result.unwrap().images[0].b64_json, "iVBORw0K");
+        assert_eq!(j.result.unwrap().images()[0].b64_json, "iVBORw0K");
+        // A DGL script's encoded image (krea2_edit.rs) comes as `media`.
+        let script = r#"{"id":"job_2","kind":"dgl","status":"completed","result":{"type":"bytes","media":[{"b64_json":"iVBORw0L","mime_type":"image/png"}]}}"#;
+        let j: BackendJob = serde_json::from_str(script).unwrap();
+        assert_eq!(j.result.unwrap().images()[0].b64_json, "iVBORw0L");
         let failed = r#"{"id":"job_2","status":"failed","error":{"code":"generation_failed","message":"generate_image returned empty results"}}"#;
         let j: BackendJob = serde_json::from_str(failed).unwrap();
         assert_eq!(j.status, BackendJobStatus::Failed);

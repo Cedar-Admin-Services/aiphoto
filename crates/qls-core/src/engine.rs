@@ -181,6 +181,52 @@ pub enum Event {
     MacBench { bench: crate::mac_bench::BenchState },
 }
 
+/// Krea 2 with images: the add-on's DGL script and inputs for the engine, with the note that
+/// names it (`krea2_edit`); None for every other request.
+fn krea_script(cfg: &AppConfig, profile: &crate::config::ModelProfile, mode: ResolvedMode, prompt: &str, req: &crate::sdcpp::ImgGenRequest) -> AppResult<Option<(String, serde_json::Value, String)>> {
+    use crate::krea2_edit::{self, AddOn};
+    if profile.model != crate::config::KREA_2 || req.ref_images.is_empty() {
+        return Ok(None);
+    }
+    let unsupported = |why: &str| AppError::new(ErrorCode::InvalidInput, why.to_string()).suggest("Choose a Qwen-Image model in the prompt bar to change images.");
+    if cfg.uses_mac_engine() {
+        return Err(unsupported("Krea 2 works from images only with the CUDA or Vulkan engine."));
+    }
+    if mode == ResolvedMode::Outpaint {
+        return Err(unsupported("Krea 2 cannot extend an image."));
+    }
+    let files = krea2_edit::files(&cfg.sdcpp_dir).ok_or_else(|| unsupported("Krea 2 needs its image add-ons to work from images."))?;
+    let add_on = krea2_edit::choose(mode, prompt, &files).ok_or_else(|| unsupported("None of Krea 2's image add-ons does this."))?;
+    let lora = files.get(add_on).expect("chosen from the installed ones");
+    // General Edit sees the image to edit only (not Qwen's coloured guide of a painted area).
+    let refs = &req.ref_images[..req.ref_images.len().min(if add_on == AddOn::General { 1 } else { 2 })];
+    let sigmas = &req.sample_params.custom_sigmas;
+    if sigmas.is_empty() {
+        return Err(AppError::internal("Krea 2 without its schedule"));
+    }
+    let loaders = krea2_edit::loaders(&crate::process::build_server_args(cfg, profile), &files.vision);
+    let job = krea2_edit::Job {
+        add_on,
+        refs: refs.len(),
+        lora,
+        model: &profile.diffusion_model,
+        text: &profile.text_encoder,
+        vae: &profile.vae,
+        width: req.width,
+        height: req.height,
+        seed: req.seed,
+        sigmas,
+    };
+    let mut note = format!("Made with {}.", add_on.name());
+    if add_on == AddOn::General {
+        note += " Its licence allows non-commercial use only.";
+    }
+    if !req.lora.is_empty() {
+        note += " Your LoRAs are not used with it.";
+    }
+    Ok(Some((krea2_edit::script(&job, &loaders), krea2_edit::inputs(&krea2_edit::prompt(add_on, refs.len(), &req.prompt), refs), note)))
+}
+
 impl Event {
     /// The event as account `user` hears it: another account's job without its content, and
     /// nothing of another account's gallery or projects (admins hear everything).
@@ -1584,7 +1630,13 @@ impl Engine {
             let mut lines = self.server.subscribe_lines();
             let detailed = self.server.status().owned;
             let submitted = Instant::now();
-            let accepted = client.submit(&sd_req).await?;
+            let accepted = match krea_script(&cfg, &profile, plan.mode, &request.prompt, &sd_req)? {
+                Some((source, inputs, note)) => {
+                    self.update(id, |j| j.view.notes.push(note));
+                    client.submit_script(&source, inputs).await?
+                }
+                None => client.submit(&sd_req).await?,
+            };
             drop(sd_req); // release the base64 payloads
             self.update(id, |j| {
                 j.view.status = JobStatus::Running;
@@ -1661,13 +1713,13 @@ impl Engine {
                     tracing::info!("speed calibration {key}: x{f:.2}");
                 }
             }
-            let result = backend_job.result.unwrap_or_default();
-            if result.images.is_empty() {
+            let result = backend_job.result.unwrap_or_default().images();
+            if result.is_empty() {
                 return Err(AppError::new(ErrorCode::GenerationFailed, "The inference server returned no image."));
             }
             let post = Arc::new(post);
-            let mut contents = Vec::with_capacity(result.images.len());
-            for im in result.images {
+            let mut contents = Vec::with_capacity(result.len());
+            for im in result {
                 let p = post.clone();
                 contents.push(
                     blocking(move || {

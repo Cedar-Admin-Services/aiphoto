@@ -14,6 +14,7 @@ pub mod convert;
 pub mod hf;
 pub mod ideogram;
 pub mod krea2;
+pub mod krea2_edit;
 pub mod imaging;
 pub mod installer;
 pub mod lora;
