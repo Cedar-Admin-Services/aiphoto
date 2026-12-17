@@ -39,3 +39,4 @@ pub mod store;
 pub mod users;
 pub mod watermark;
 pub mod wic;
+pub mod writer;

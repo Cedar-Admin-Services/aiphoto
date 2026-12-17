@@ -391,7 +391,31 @@ export interface AppConfig {
   enhancerT2iPrompt?: string;
   enhancerEditPrompt?: string;
   enhancerComposePrompt?: string;
+  /** Prompt+'s instructions for one model (profile id); "" = that model's built-in ones. */
+  enhancerModels?: Record<string, EnhancerPrompts>;
+  /** The language model that writes Prompt+'s prompts when the engine cannot: a writer id, "" = the best one installed, "off". */
+  promptWriter?: string;
+  /** Runs it on the GPU (as much of it as fits next to the image model). */
+  promptWriterGpu?: boolean;
   ui: Record<string, unknown>;
+}
+
+export interface EnhancerPrompts {
+  t2i?: string;
+  edit?: string;
+  compose?: string;
+}
+
+/** Prompt+'s built-in instructions, by model family, and the writers llama.cpp can run here. */
+export interface EnhancerDefaults {
+  t2i: string;
+  edit: string;
+  compose: string;
+  max_chars: number;
+  families?: Record<string, Required<EnhancerPrompts>>;
+  writers?: { id: string; label: string }[];
+  /** The engine writes text itself (null: not running). */
+  engine_writes?: boolean | null;
 }
 
 export type InstallItemState = "present" | "pending" | "downloading" | "verifying" | "extracting" | "done" | "failed" | "cancelled";

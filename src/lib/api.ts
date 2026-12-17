@@ -9,7 +9,7 @@ import type { ProjectData } from "./store";
 import type {
   HfStatus,
   GpuBackend,
-  AppConfig, AppErrorBody, GenerationRecord, GenerationRequest, HardwareReport, InputRecord, InstallStatus, JobView, LoraHfStatus, LoraItem, LutEntry, MacBenchState, ModelFileInfo, ModelScan, ModelSlot, ModelsStatus, Plan,
+  AppConfig, AppErrorBody, EnhancerDefaults, GenerationRecord, GenerationRequest, HardwareReport, InputRecord, InstallStatus, JobView, LoraHfStatus, LoraItem, LutEntry, MacBenchState, ModelFileInfo, ModelScan, ModelSlot, ModelsStatus, Plan,
   ServiceEvent, SetupReport, StatusResponse, UpscalerItem,
 } from "./types";
 
@@ -214,7 +214,7 @@ export const api = {
     return { ...c, ui: { ...((c.ui ?? {}) as Record<string, unknown>), ...localUi() } };
   },
   /** The prompt enhancer's built-in instructions. */
-  enhancerDefaults: () => call<{ t2i: string; edit: string; compose: string; max_chars: number }>("/enhancer/defaults"),
+  enhancerDefaults: () => call<EnhancerDefaults>("/enhancer/defaults"),
   saveConfig: async (c: AppConfig) => {
     if (isAdmin()) return call<{ saved: boolean; backend_restart_needed: boolean }>("/config", { method: "PUT", body: json(c) });
     // A user: their own flags stay in this browser; anything else is an admin's.

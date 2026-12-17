@@ -303,7 +303,11 @@ async fn status(State(s): St, Extension(Who(me)): Extension<Who>) -> Json<Value>
             "samplers": srv.capabilities.as_ref().map(|c| c.samplers.clone()).unwrap_or_default(),
             "schedulers": srv.capabilities.as_ref().map(|c| c.schedulers.clone()).unwrap_or_default(),
             "upscale": srv.capabilities.as_ref().map(|c| c.upscale || c.generation_model_selection),
-            "text_generation": srv.capabilities.as_ref().map(|c| c.text_generation),
+            // The engine's own, or llama.cpp's for Prompt+ (writer.rs).
+            "text_generation": match (srv.capabilities.as_ref(), qls_core::writer::launch(&cfg).is_some()) {
+                (_, true) => Some(true),
+                (c, false) => c.map(|c| c.text_generation),
+            },
         },
         "upscaler": { "model": cfg.upscaler().map(|u| u.0).unwrap_or_else(|| cfg.upscaler_model.clone()), "available": cfg.upscaler_file().is_some() },
         "engine": { "release": catalog::engine_tag(), "update_needed": engine_update },
@@ -657,9 +661,19 @@ async fn get_config(State(s): St) -> Json<AppConfig> {
 }
 
 /// The prompt enhancer's built-in system prompts (Settings shows them for "" and restores them).
-async fn enhancer_defaults() -> Json<Value> {
-    use qls_core::enhancer;
-    Json(json!({ "t2i": enhancer::T2I_SYSTEM_PROMPT, "edit": enhancer::EDIT_SYSTEM_PROMPT, "compose": enhancer::COMPOSE_SYSTEM_PROMPT, "max_chars": enhancer::MAX_SYSTEM_PROMPT_CHARS }))
+/// Prompt+'s built-in instructions (`families`: by model family, `ModelProfile::model`), and the
+/// language models llama.cpp can write them with when the engine cannot (`writer.rs`).
+async fn enhancer_defaults(State(s): St) -> Json<Value> {
+    use qls_core::{config, enhancer, planner::ResolvedMode};
+    let family = |f: &str| json!({ "t2i": enhancer::builtin(f, ResolvedMode::Generate), "edit": enhancer::builtin(f, ResolvedMode::Edit), "compose": enhancer::builtin(f, ResolvedMode::Compose) });
+    let cfg = s.engine.config();
+    let engine_writes = s.engine.server.status().capabilities.map(|c| c.text_generation);
+    Json(json!({
+        "t2i": enhancer::T2I_SYSTEM_PROMPT, "edit": enhancer::EDIT_SYSTEM_PROMPT, "compose": enhancer::COMPOSE_SYSTEM_PROMPT, "max_chars": enhancer::MAX_SYSTEM_PROMPT_CHARS,
+        "families": { (config::QWEN_IMAGE_21): family(config::QWEN_IMAGE_21), (config::IDEOGRAM_46): family(config::IDEOGRAM_46), (config::KREA_2): family(config::KREA_2) },
+        "writers": qls_core::writer::installed(&cfg.sdcpp_dir),
+        "engine_writes": engine_writes,
+    }))
 }
 
 async fn put_config(State(s): St, Extension(caller): Extension<Caller>, Extension(Who(me)): Extension<Who>, Json(mut cfg): Json<AppConfig>) -> ApiResult<Json<Value>> {

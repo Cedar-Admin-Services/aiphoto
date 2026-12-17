@@ -471,6 +471,8 @@ pub enum CancelOutcome {
 pub struct SdcppClient {
     base: String,
     http: reqwest::Client,
+    /// Writes text in place of the engine, which cannot (`writer.rs`).
+    writer: Option<(std::sync::Arc<crate::writer::Writer>, crate::writer::Launch)>,
 }
 
 fn unavailable(e: impl std::fmt::Display) -> AppError {
@@ -484,7 +486,13 @@ impl SdcppClient {
             .connect_timeout(Duration::from_secs(3))
             .build()
             .expect("http client");
-        Self { base: format!("http://127.0.0.1:{port}"), http }
+        Self { base: format!("http://127.0.0.1:{port}"), http, writer: None }
+    }
+
+    /// This client with `text_gen` answered by llama.cpp (`writer.rs`) instead of the engine.
+    pub fn with_writer(mut self, writer: std::sync::Arc<crate::writer::Writer>, launch: crate::writer::Launch) -> Self {
+        self.writer = Some((writer, launch));
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -588,6 +596,9 @@ impl SdcppClient {
     /// server first waits for a running generation, then reads the images).
     pub async fn text_gen(&self, req: &TextGenRequest, idle: Duration, mut on_delta: impl FnMut(&str), cancelled: impl Fn() -> bool) -> Result<TextGenDone, AppError> {
         use futures_util::StreamExt;
+        if let Some((writer, launch)) = &self.writer {
+            return writer.text_gen(launch, req, idle, on_delta, cancelled).await;
+        }
         let cancel_err = || AppError::new(ErrorCode::Cancelled, "Cancelled.");
         let failed = |detail: String| AppError::new(ErrorCode::GenerationFailed, "The prompt enhancer failed.").detail(detail);
         let body = serde_json::to_vec(&TextGenRequest { stream: true, ..req.clone() }).map_err(AppError::internal)?;

@@ -477,6 +477,16 @@ pub struct AppConfig {
     pub enhancer_t2i_prompt: String,
     pub enhancer_edit_prompt: String,
     pub enhancer_compose_prompt: String,
+    /// Prompt+'s instructions for one model (profile id), in place of the built-in ones for that
+    /// model (`enhancer::builtin`). The three fields above, from before instructions had a model,
+    /// are moved here for every model by `normalize`.
+    pub enhancer_models: std::collections::BTreeMap<String, EnhancerPrompts>,
+    /// The language model that writes Prompt+'s prompts when the engine cannot (`writer.rs`):
+    /// a `writer::MODELS` id, "" = the best one installed, "off".
+    pub prompt_writer: String,
+    /// Runs it on the GPU (fast; stopped after each use, to give the image model its memory back)
+    /// instead of the CPU.
+    pub prompt_writer_gpu: bool,
     /// The user's LoRAs (Settings → LoRA), each a copy in `lora_dir`. Changed only through the
     /// LoRA endpoints: a whole-config save keeps the current list (`Engine::set_config`).
     pub loras: Vec<LoraEntry>,
@@ -524,9 +534,27 @@ impl Default for AppConfig {
             enhancer_t2i_prompt: String::new(),
             enhancer_edit_prompt: String::new(),
             enhancer_compose_prompt: String::new(),
+            enhancer_models: Default::default(),
+            prompt_writer: String::new(),
+            prompt_writer_gpu: true,
             loras: vec![],
             ui: serde_json::json!({}),
         }
+    }
+}
+
+/// Prompt+'s instructions for one model; "" = its built-in one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnhancerPrompts {
+    pub t2i: String,
+    pub edit: String,
+    pub compose: String,
+}
+
+impl EnhancerPrompts {
+    pub fn is_empty(&self) -> bool {
+        self.t2i.trim().is_empty() && self.edit.trim().is_empty() && self.compose.trim().is_empty()
     }
 }
 
@@ -768,6 +796,29 @@ impl AppConfig {
                 custom.clear();
             }
         }
+        // Instructions from before they had a model: every model's, where it has none of its own.
+        let legacy = EnhancerPrompts { t2i: std::mem::take(&mut self.enhancer_t2i_prompt), edit: std::mem::take(&mut self.enhancer_edit_prompt), compose: std::mem::take(&mut self.enhancer_compose_prompt) };
+        if !legacy.is_empty() {
+            for p in &self.profiles {
+                let mine = self.enhancer_models.entry(p.id.clone()).or_default();
+                for (own, old) in [(&mut mine.t2i, &legacy.t2i), (&mut mine.edit, &legacy.edit), (&mut mine.compose, &legacy.compose)] {
+                    if own.trim().is_empty() {
+                        own.clone_from(old);
+                    }
+                }
+            }
+        }
+        // Equal to the model's built-in one: saved as "" so it follows future defaults.
+        let families: std::collections::HashMap<String, String> = self.profiles.iter().map(|p| (p.id.clone(), p.model.clone())).collect();
+        for (id, prompts) in &mut self.enhancer_models {
+            let family = families.get(id).map_or(QWEN_IMAGE_21, String::as_str);
+            for (custom, mode) in [(&mut prompts.t2i, crate::planner::ResolvedMode::Generate), (&mut prompts.edit, crate::planner::ResolvedMode::Edit), (&mut prompts.compose, crate::planner::ResolvedMode::Compose)] {
+                if custom.trim().is_empty() || custom.trim() == crate::enhancer::builtin(family, mode) {
+                    custom.clear();
+                }
+            }
+        }
+        self.enhancer_models.retain(|id, p| !p.is_empty() && families.contains_key(id));
         for p in &mut self.profiles {
             p.source = if p.id == OFFICIAL_PROFILE_ID { ProfileSource::Official } else { ProfileSource::User };
             if p.model.trim().is_empty() {
@@ -1057,6 +1108,11 @@ impl AppConfig {
             self.profiles = current.profiles.clone();
             self.active_profile = current.active_profile.clone();
         }
+        if !admin {
+            self.enhancer_models = current.enhancer_models.clone();
+            self.prompt_writer = current.prompt_writer.clone();
+            self.prompt_writer_gpu = current.prompt_writer_gpu;
+        }
         self.extra_server_args = current.extra_server_args.clone();
         self.server_port = current.server_port;
         self.service_port = current.service_port;
@@ -1093,7 +1149,8 @@ impl AppConfig {
             return Err(AppError::new(ErrorCode::InvalidConfig, "Simulated VRAM must be between 4096 and 196608 MiB (or 0 to detect it)."));
         }
         let max = crate::enhancer::MAX_SYSTEM_PROMPT_CHARS;
-        if [&self.enhancer_t2i_prompt, &self.enhancer_edit_prompt, &self.enhancer_compose_prompt].iter().any(|p| p.chars().count() > max) {
+        let per_model = self.enhancer_models.values().flat_map(|p| [&p.t2i, &p.edit, &p.compose]);
+        if [&self.enhancer_t2i_prompt, &self.enhancer_edit_prompt, &self.enhancer_compose_prompt].into_iter().chain(per_model).any(|p| p.chars().count() > max) {
             return Err(AppError::new(ErrorCode::InvalidConfig, format!("Prompt enhancer instructions can be at most {max} characters.")));
         }
         Ok(())
@@ -1156,18 +1213,46 @@ mod tests {
         c.enhancer_t2i_prompt = format!("{}\n", crate::enhancer::T2I_SYSTEM_PROMPT);
         c.enhancer_edit_prompt = "Retouch jewelry only.".into();
         c.normalize();
-        assert_eq!((c.enhancer_t2i_prompt.as_str(), c.enhancer_edit_prompt.as_str()), ("", "Retouch jewelry only."));
+        // Instructions from before they had a model become every model's own.
+        let id = c.profile().id.clone();
+        assert_eq!((c.enhancer_t2i_prompt.as_str(), c.enhancer_edit_prompt.as_str()), ("", ""));
+        assert_eq!(c.enhancer_models[&id], EnhancerPrompts { edit: "Retouch jewelry only.".into(), ..Default::default() });
+        assert_eq!(crate::enhancer::system_prompt(&c, crate::planner::ResolvedMode::Edit), "Retouch jewelry only.");
         let v = serde_json::to_value(&c).unwrap();
-        assert_eq!(v["enhancerEditPrompt"], "Retouch jewelry only.");
+        assert_eq!(v["enhancerModels"][&id]["edit"], "Retouch jewelry only.");
         assert!(c.validate().is_ok());
-        c.enhancer_compose_prompt = format!(" {} ", crate::enhancer::COMPOSE_SYSTEM_PROMPT);
+        // A model's restored built-in is saved blank; a model with nothing of its own is dropped.
+        c.enhancer_models.get_mut(&id).unwrap().compose = format!(" {} ", crate::enhancer::COMPOSE_SYSTEM_PROMPT);
+        c.enhancer_models.insert("gone".into(), EnhancerPrompts { t2i: "x".into(), ..Default::default() });
         c.normalize();
-        assert!(c.enhancer_compose_prompt.is_empty());
-        c.enhancer_edit_prompt = "x".repeat(crate::enhancer::MAX_SYSTEM_PROMPT_CHARS + 1);
+        assert!(c.enhancer_models[&id].compose.is_empty() && !c.enhancer_models.contains_key("gone"));
+        c.enhancer_models.get_mut(&id).unwrap().edit = "x".repeat(crate::enhancer::MAX_SYSTEM_PROMPT_CHARS + 1);
         assert!(c.validate().is_err());
-        c.enhancer_edit_prompt.clear();
+        c.enhancer_models.clear();
         c.enhancer_compose_prompt = "x".repeat(crate::enhancer::MAX_SYSTEM_PROMPT_CHARS + 1);
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn each_model_has_its_own_prompt_plus_instructions() {
+        use crate::planner::ResolvedMode::{Compose, Edit, Generate};
+        let mut c = AppConfig::default();
+        c.normalize();
+        let qwen = c.profile().clone();
+        c.profiles.push(ModelProfile { id: "hf-i".into(), model: IDEOGRAM_46.into(), ..qwen.clone() });
+        c.normalize();
+        // Built-in: Ideogram writes its JSON caption for new images, the generic ones otherwise.
+        c.active_profile = "hf-i".into();
+        assert_eq!(crate::enhancer::system_prompt(&c, Generate), crate::enhancer::IDEOGRAM_T2I_SYSTEM_PROMPT);
+        assert_eq!(crate::enhancer::system_prompt(&c, Edit), crate::enhancer::EDIT_SYSTEM_PROMPT);
+        c.active_profile = qwen.id.clone();
+        assert_eq!(crate::enhancer::system_prompt(&c, Generate), crate::enhancer::T2I_SYSTEM_PROMPT);
+        // One model's own instructions change only that model.
+        c.enhancer_models.insert("hf-i".into(), EnhancerPrompts { compose: "Logos only.".into(), ..Default::default() });
+        c.normalize();
+        assert_eq!(crate::enhancer::system_prompt(&c, Compose), crate::enhancer::COMPOSE_SYSTEM_PROMPT);
+        c.active_profile = "hf-i".into();
+        assert_eq!(crate::enhancer::system_prompt(&c, Compose), "Logos only.");
     }
 
     #[test]

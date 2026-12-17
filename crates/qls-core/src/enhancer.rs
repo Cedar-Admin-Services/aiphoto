@@ -25,6 +25,22 @@ pub const T2I_SYSTEM_PROMPT: &str = r#"You write prompts for an image generation
 Output only the prompt."#;
 
 /// Built-in system prompt for image-grounded edits and combines.
+/// Ideogram 4.6 was trained on JSON captions (ideogram-oss/ideogram4.6: caption_verifier.py and the
+/// magic prompt's text-to-image system prompt); `ideogram::is_caption` sends one unchanged. Keys
+/// in the verifier's order, no style block and no boxes, like the shipped magic prompt.
+pub const IDEOGRAM_T2I_SYSTEM_PROMPT: &str = r#"You write captions for the Ideogram 4.6 image model, which was trained on JSON captions. Turn the user's request, in any language, into one JSON object and reply with that JSON only: no code fence, no comment before or after.
+
+Use exactly these keys, in this order:
+{"high_level_description": "...", "compositional_deconstruction": {"background": "...", "elements": [{"type": "obj", "desc": "..."}, {"type": "text", "text": "...", "desc": "..."}]}}
+
+- high_level_description: one sentence of at most 50 words that starts with the subject and names the medium (photograph, illustration, 3D render, graphic design) and the composition. Never start with "This image shows".
+- background: the empty setting only: walls, floor or ground, sky, weather, distant scenery and the overall light. Never put people, animals, furniture, vehicles, signs or plants here.
+- elements: one element per subject or object. An "obj" desc is 30 to 60 words: what it is first, then colours, materials, clothing, pose or expression, and where it is in the picture (for example "in the lower left, in front of the window").
+- Every text that must appear in the image is its own "text" element: "text" holds the exact characters (keep the user's language, case and accents; use \n for line breaks) and "desc" says the size, place, typeface, weight and colour.
+- Commit to one concrete choice for every detail; no "such as", "various", "or", "possibly".
+- Unless the user asks for another medium, make it a natural photograph with ordinary daylight and neutral colours.
+- Write in English, except the text to render. Add believable secondary details the user did not mention only when the request is short; never add text, logos or concepts the user did not ask for."#;
+
 pub const EDIT_SYSTEM_PROMPT: &str = r#"You write prompts for an image editing model. You see the input image and the user's instruction. Rewrite the instruction as one precise English editing instruction.
 - Start with the operation (Change, Replace, Remove, Add, Turn, Place, ...) and say exactly what changes, where it is in the image and what it becomes. Make the change complete and clearly visible, not faint.
 - Describe in detail only what changes. For everything else end with one sentence such as "Keep everything else in the image unchanged." Do not describe the parts that stay: describing them makes the model redraw them.
@@ -190,14 +206,27 @@ pub fn expand_request(sides: &str, prompt: &str, image: String, seed: i64) -> Te
     }
 }
 
-/// The system prompt for `mode`: the one saved in Settings, or the built-in one.
+/// The built-in system prompt for `mode` with a model of `family` (`ModelProfile::model`).
+pub fn builtin(family: &str, mode: ResolvedMode) -> &'static str {
+    match (family, mode) {
+        (crate::config::IDEOGRAM_46, ResolvedMode::Generate) => IDEOGRAM_T2I_SYSTEM_PROMPT,
+        (_, ResolvedMode::Generate) => T2I_SYSTEM_PROMPT,
+        (_, ResolvedMode::Compose) => COMPOSE_SYSTEM_PROMPT,
+        _ => EDIT_SYSTEM_PROMPT,
+    }
+}
+
+/// The system prompt for `mode` with the job's model: the one saved for that model in Settings,
+/// then one saved before instructions had a model, then the model's built-in one.
 pub fn system_prompt(cfg: &AppConfig, mode: ResolvedMode) -> String {
-    let (custom, default) = match mode {
-        ResolvedMode::Generate => (&cfg.enhancer_t2i_prompt, T2I_SYSTEM_PROMPT),
-        ResolvedMode::Compose => (&cfg.enhancer_compose_prompt, COMPOSE_SYSTEM_PROMPT),
-        _ => (&cfg.enhancer_edit_prompt, EDIT_SYSTEM_PROMPT),
+    let profile = cfg.profile();
+    let mine = cfg.enhancer_models.get(&profile.id);
+    let (own, old) = match mode {
+        ResolvedMode::Generate => (mine.map(|p| &p.t2i), &cfg.enhancer_t2i_prompt),
+        ResolvedMode::Compose => (mine.map(|p| &p.compose), &cfg.enhancer_compose_prompt),
+        _ => (mine.map(|p| &p.edit), &cfg.enhancer_edit_prompt),
     };
-    if custom.trim().is_empty() { default.to_string() } else { custom.trim().to_string() }
+    [own.map_or("", |s| s.trim()), old.trim()].into_iter().find(|s| !s.is_empty()).map_or_else(|| builtin(&profile.model, mode).to_string(), str::to_string)
 }
 
 /// The `text_gen` request for a job: its seed (so the same seed writes the same prompt, and
@@ -250,6 +279,10 @@ pub fn compose_request(cfg: &AppConfig, labels: &[String], prompt: &str, seed: i
 /// whole text. None when nothing usable is left.
 pub fn clean(text: &str) -> Option<String> {
     let mut t = text.trim();
+    // A code fence around the whole answer (```json ... ```), as small models add to JSON.
+    if let Some(inner) = t.strip_prefix("```").and_then(|r| r.strip_suffix("```")) {
+        t = inner.trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim();
+    }
     for label in ["Prompt:", "Instruction:", "Editing instruction:", "Description:"] {
         if t.get(..label.len()).is_some_and(|head| head.eq_ignore_ascii_case(label)) {
             t = t[label.len()..].trim_start();
@@ -378,5 +411,6 @@ mod tests {
         assert_eq!(clean(" \n "), None);
         assert_eq!(clean("Prompt:"), None);
         assert_eq!(clean("Ünïcode first").as_deref(), Some("Ünïcode first"), "no slicing inside a character");
+        assert_eq!(clean("```json\n{\"high_level_description\": \"A fox.\"}\n```").as_deref(), Some("{\"high_level_description\": \"A fox.\"}"));
     }
 }

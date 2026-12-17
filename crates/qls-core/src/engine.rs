@@ -267,6 +267,8 @@ pub struct Engine {
     pub hf_add: Mutex<crate::hf::AddStatus>,
     /// A LoRA downloaded from a Hugging Face link (Settings → LoRA).
     pub lora_add: Mutex<lora::AddStatus>,
+    /// llama.cpp for Prompt+ when the engine cannot write text.
+    pub writer: Arc<crate::writer::Writer>,
     /// Set to stop the model being added from Hugging Face while it converts (convert.rs).
     pub hf_stop: Arc<std::sync::atomic::AtomicBool>,
     pub mac_bench: Arc<crate::mac_bench::MacBench>,
@@ -390,6 +392,7 @@ impl Engine {
             installer: crate::installer::Installer::new(),
             hf_add: Mutex::new(Default::default()),
             lora_add: Mutex::new(Default::default()),
+            writer: crate::writer::Writer::new(),
             hf_stop: Default::default(),
             mac_bench: crate::mac_bench::MacBench::new(),
             backend_version: Mutex::new(None),
@@ -1529,8 +1532,15 @@ impl Engine {
         // Whether the running server can use the upscaler (an engine older than MoSR lists the
         // file but cannot run it; an external server may lack --hires-upscalers-dir):
         // enlargements fall back to Lanczos. Fresh, because the server rescans the folder.
-        let client = SdcppClient::new(self.server.port());
-        let caps = client.capabilities(Duration::from_secs(5)).await.ok().or_else(|| self.server.capabilities()).unwrap_or_default();
+        let mut client = SdcppClient::new(self.server.port());
+        let mut caps = client.capabilities(Duration::from_secs(5)).await.ok().or_else(|| self.server.capabilities()).unwrap_or_default();
+        // An engine that cannot write text: Prompt+ and the scene reading use llama.cpp.
+        if !caps.text_generation {
+            if let Some(launch) = crate::writer::launch(&cfg) {
+                client = client.with_writer(self.writer.clone(), launch);
+                caps.text_generation = true;
+            }
+        }
         let esrgan = plan.upscaler.clone().filter(|n| caps.has_upscaler(n, true));
         let needs_esrgan = plan.upscale.is_some() || plan.output.area() as f64 > plan.content.area() as f64 * 1.21;
         if needs_esrgan && plan.upscaler.is_some() && esrgan.is_none() {

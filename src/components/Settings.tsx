@@ -14,7 +14,7 @@ import { LoraSettings } from "./LoraSettings";
 import { RemoteAccess } from "./RemoteAccess";
 import { UpscalerControls } from "./Upscalers";
 import { WHATS_NEW_VERSION } from "./WhatsNew";
-import type { AppConfig, Check, MacBenchState, SetupReport, TextEncoderPlacement } from "../lib/types";
+import type { AppConfig, Check, EnhancerDefaults, EnhancerPrompts, MacBenchState, SetupReport, TextEncoderPlacement } from "../lib/types";
 import { IconButton, Seg, Switch } from "./ui";
 import { autoCheckEnabled, checkForUpdate } from "../lib/updates";
 
@@ -259,7 +259,9 @@ export function Settings() {
   const [mine, setMine] = useState(myModel);
   const [theme, setTheme] = useState(themeChoice);
   const [language, setLanguage] = useState(langChoice);
-  const [enhancerDefaults, setEnhancerDefaults] = useState<{ t2i: string; edit: string; compose?: string; max_chars: number } | null>(null);
+  const [enhancerDefaults, setEnhancerDefaults] = useState<EnhancerDefaults | null>(null);
+  // The model whose Prompt+ instructions are shown ("" = the default model).
+  const [plusModel, setPlusModel] = useState("");
   const textGeneration = useStore((s) => s.status?.server.text_generation);
 
   useEffect(() => {
@@ -305,6 +307,11 @@ export function Settings() {
 
   if (!cfg) return null;
   const profile = cfg.profiles.find((p) => p.id === cfg.activeProfile) ?? cfg.profiles[0];
+  // Prompt+'s instructions for one model: its own, else its family's built-in ones.
+  const plusProfile = cfg.profiles.find((p) => p.id === plusModel) ?? cfg.profiles.find((p) => p.id === mine) ?? profile;
+  const plusOwn = cfg.enhancerModels?.[plusProfile.id] ?? {};
+  const plusBuiltin = enhancerDefaults ? (enhancerDefaults.families?.[plusProfile.model] ?? enhancerDefaults) : null;
+  const setPlus = (patch: EnhancerPrompts) => set({ enhancerModels: { ...cfg.enhancerModels, [plusProfile.id]: { ...plusOwn, ...patch } } });
   // Apple Silicon (Metal) has unified memory: no VRAM, device picker or CUDA-only options.
   const mac = cfg.gpuBackend === "metal";
   const appVersion = getState().status?.service.version ?? "";
@@ -512,29 +519,65 @@ export function Settings() {
               <div className="setting-card" style={{ alignItems: "flex-start" }}>
                 <span className="muted">{t("settings.promptPlusWarning")}</span>
               </div>
+              {enhancerDefaults?.engine_writes !== true && (enhancerDefaults?.writers?.length ?? 0) > 0 && (
+                <>
+                  <label className="field-row">
+                    <span>{t("settings.promptWriter")}</span>
+                    <select className="select" value={cfg.promptWriter || enhancerDefaults!.writers![0].id} onChange={(e) => set({ promptWriter: e.target.value === enhancerDefaults!.writers![0].id ? "" : e.target.value })}>
+                      {enhancerDefaults!.writers!.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.label}
+                        </option>
+                      ))}
+                      <option value="off">{t("settings.promptWriterOff")}</option>
+                    </select>
+                  </label>
+                  <span className="muted" style={{ marginTop: -8 }}>
+                    {t("settings.promptWriterHelp")}
+                  </span>
+                  {cfg.promptWriter !== "off" && (
+                    <div className="field-row">
+                      <span>{t("settings.promptWriterGpu")}</span>
+                      <Switch on={cfg.promptWriterGpu ?? true} onChange={(v) => set({ promptWriterGpu: v })} />
+                    </div>
+                  )}
+                </>
+              )}
+              {cfg.profiles.length > 1 && (
+                <label className="field-row">
+                  <span>{t("settings.promptPlusFor")}</span>
+                  <select className="select" value={plusProfile.id} onChange={(e) => setPlusModel(e.target.value)}>
+                    {cfg.profiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.displayName}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <EnhancerPrompt
                 label={t("settings.enhancerT2i")}
                 help={t("settings.enhancerT2iHelp")}
-                value={cfg.enhancerT2iPrompt ?? ""}
-                builtin={enhancerDefaults?.t2i ?? null}
+                value={plusOwn.t2i ?? ""}
+                builtin={plusBuiltin?.t2i ?? null}
                 max={enhancerDefaults?.max_chars ?? 20000}
-                onChange={(v) => set({ enhancerT2iPrompt: v })}
+                onChange={(v) => setPlus({ t2i: v })}
               />
               <EnhancerPrompt
                 label={t("settings.enhancerEdit")}
                 help={t("settings.enhancerEditHelp")}
-                value={cfg.enhancerEditPrompt ?? ""}
-                builtin={enhancerDefaults?.edit ?? null}
+                value={plusOwn.edit ?? ""}
+                builtin={plusBuiltin?.edit ?? null}
                 max={enhancerDefaults?.max_chars ?? 20000}
-                onChange={(v) => set({ enhancerEditPrompt: v })}
+                onChange={(v) => setPlus({ edit: v })}
               />
               <EnhancerPrompt
                 label={t("settings.enhancerCompose")}
                 help={t("settings.enhancerComposeHelp")}
-                value={cfg.enhancerComposePrompt ?? ""}
-                builtin={enhancerDefaults?.compose ?? null}
+                value={plusOwn.compose ?? ""}
+                builtin={plusBuiltin?.compose ?? null}
                 max={enhancerDefaults?.max_chars ?? 20000}
-                onChange={(v) => set({ enhancerComposePrompt: v })}
+                onChange={(v) => setPlus({ compose: v })}
               />
               </>
               )}
