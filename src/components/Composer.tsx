@@ -1,14 +1,14 @@
-import { ArrowUp, Brush, Check, ChevronDown, Expand, Eye, FolderOpen, Gauge, ImagePlus, Layers, Lightbulb, Maximize, Pencil, Settings, Settings2, SlidersHorizontal, Sparkles, Square, Undo2, WandSparkles, X } from "lucide-react";
+import { ArrowUp, Box, Brush, Check, ChevronDown, Expand, Eye, FolderOpen, Gauge, ImagePlus, Layers, Lightbulb, Maximize, Pencil, Settings, Settings2, SlidersHorizontal, Sparkles, Square, Undo2, WandSparkles, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, urls } from "../lib/api";
+import { api, myModel, urls } from "../lib/api";
 import { activeLoras, activeOverrides, aspectLabel, buildRequest, composing, editing, expansionPixels, formatDuration, hasOutpaint, imageName, MAX_LORAS, moveRef, needsPrompt, parseRatio, toggleLora, typedWords, wantsPromptReview, withActionVerb, type Ref } from "../lib/logic";
 import { native } from "../lib/native";
 import { haptic } from "../lib/haptics";
 import { inBrowser, useNarrow } from "../lib/platform";
 import {
-  addAsReference, addInputs, openEditor, cancelPromptReview, editShownImage, enhancerAvailable, focusPrompt, getState, itemSource, openSettings, selectedItem, sessionLabels, setProjectLoras, setState, startNewImage, submitComposer, toastError, undoEnhancedPrompt, updateComposer, useStore, type SessionItem,
+  addAsReference, addInputs, chooseModel, openEditor, cancelPromptReview, editShownImage, enhancerAvailable, focusPrompt, getState, itemSource, openSettings, selectedItem, sessionLabels, setProjectLoras, setState, startNewImage, submitComposer, toastError, undoEnhancedPrompt, updateComposer, useStore, type SessionItem,
 } from "../lib/store";
-import type { InpaintAction, Plan, Quality } from "../lib/types";
+import type { InpaintAction, ModelProfile, Plan, Quality } from "../lib/types";
 import { AdvancedPanel } from "./Advanced";
 import { reviewPhotos } from "./PhotoReview";
 import { AspectGrid, pickAspect, RatioIcon, resolutionLabel, ResolutionMenu } from "./SizeMenus";
@@ -343,8 +343,54 @@ function AddImage() {
   );
 }
 
+/** The model this account makes images with (the same choice as Settings → General), when there is more than one. */
+function ModelPill() {
+  useStore((s) => s.model); // re-render after a choice here or in Settings
+  const [cfg, setCfg] = useState<{ profiles: ModelProfile[]; active: string } | null>(null);
+  const load = () => api.config().then((c) => setCfg({ profiles: c.profiles, active: c.activeProfile }), () => {});
+  useEffect(() => {
+    load();
+  }, []);
+  if (!cfg || cfg.profiles.length < 2) return null;
+  const mine = myModel(); // this account's, kept in this browser
+  const current = cfg.profiles.find((p) => p.id === mine) ?? cfg.profiles.find((p) => p.id === cfg.active) ?? cfg.profiles[0];
+  return (
+    <Popover
+      className="model-menu"
+      trigger={(open, toggle) => (
+        <button
+          className={`pill ${open ? "on" : ""}`}
+          onClick={() => {
+            if (!open) load(); // a model added or removed meanwhile
+            toggle();
+          }}
+          title={t("composer.model")}
+          aria-label={`${t("composer.model")}: ${current.displayName}`}
+        >
+          <Box size={15} />
+          <span className="lbl">{current.displayName}</span>
+          <ChevronDown size={13} className="chev" />
+        </button>
+      )}
+    >
+      {(close) =>
+        cfg.profiles.map((p) => (
+          <Option
+            key={p.id}
+            selected={p.id === current.id}
+            label={p.displayName}
+            sub={p.id === cfg.active ? t("composer.modelDefault") : undefined}
+            onClick={() => (chooseModel(p.id === cfg.active ? "" : p.id), close())}
+          />
+        ))
+      }
+    </Popover>
+  );
+}
+
 function usePlanPreview(): { plan: Plan | null; error: string | null } {
   const c = useStore((s) => s.composer);
+  const model = useStore((s) => s.model);
   const connected = useStore((s) => s.connected);
   const [res, setRes] = useState<{ plan: Plan | null; error: string | null }>({ plan: null, error: null });
   useEffect(() => {
@@ -362,7 +408,7 @@ function usePlanPreview(): { plan: Plan | null; error: string | null } {
       cancelled = true;
       window.clearTimeout(t);
     };
-  }, [connected, c.prompt, c.refs, c.mode, c.quality, c.resolution, c.aspect, c.outpaint, c.mask, c.inpaintAction, c.customWidth, c.customHeight, c.advanced]);
+  }, [connected, model, c.prompt, c.refs, c.mode, c.quality, c.resolution, c.aspect, c.outpaint, c.mask, c.inpaintAction, c.customWidth, c.customHeight, c.advanced]);
   return res;
 }
 
@@ -729,6 +775,8 @@ export function Composer() {
           <div className="controls-row">
           <div className="controls">
             <AddImage />
+
+            <ModelPill />
 
             {c.mask && !c.mask.marks && (
               <Seg value={c.inpaintAction} options={inpaintActions()} onChange={(v) => (updateComposer({ inpaintAction: v, prompt: withActionVerb(c.prompt, v), enhancedFrom: null }), focusPrompt(true))} />

@@ -940,6 +940,7 @@ pre.diag { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font
 
 /* ---------- aspect ratio and size menus ---------- */
 .popover.wide { min-width: 0; }
+.popover.model-menu { min-width: min(340px, calc(100vw - 32px)); }
 /* the width is a class, not inline, so phones can widen it (sheet) */
 /* Everything in it can be copied. In the stylesheet, not inline: the build adds -webkit-user-select,
    which WebKit (macOS, Linux, iPhone) needs to undo the body's; an inline style gets no prefix. */

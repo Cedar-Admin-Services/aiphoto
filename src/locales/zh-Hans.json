@@ -892,6 +892,8 @@
   "composer.aspectAutoEdit": "与图像 1 相同",
   "composer.resolution": "分辨率",
   "composer.quality": "画质",
+  "composer.model": "模型",
+  "composer.modelDefault": "默认",
   "composer.advancedOverridesLabel_other": "高级设置 · 已自定义 {count} 项",
   "composer.advancedOverriding": "高级设置覆盖了预设（{list}）",
   "composer.advanced": "高级",

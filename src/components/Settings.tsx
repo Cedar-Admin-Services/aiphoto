@@ -1,12 +1,12 @@
 import { Activity, Copy, Cpu, Download, FolderOpen, HardDrive, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, UserRound, Users as UsersIcon, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { api, isAdmin, myModel, setMyModel } from "../lib/api";
+import { api, isAdmin, myModel } from "../lib/api";
 import { HfModels } from "./HfModels";
 import { AccountSettings, UsersSettings } from "./Users";
 import { native } from "../lib/native";
 import { inBrowser } from "../lib/platform";
-import { getState, openModelSetup, refreshStatus, setState, startTour, toastError, toastInfo, useStore } from "../lib/store";
+import { chooseModel, getState, openModelSetup, refreshStatus, setState, startTour, toastError, toastInfo, useStore } from "../lib/store";
 import { formatBytes, macBenchProgress } from "../lib/logic";
 import { setThemeChoice, themeChoice, type ThemeChoice } from "../lib/theme";
 import { LANGUAGES, langChoice, setLangChoice, systemLang, t, type LangChoice } from "../lib/i18n";
@@ -348,7 +348,7 @@ export function Settings() {
       () => {},
     );
   const chooseMine = (id: string) => {
-    setMyModel(id);
+    chooseModel(id);
     setMine(id);
   };
   const setProfile = (patch: Partial<ModelProfile>) => set({ profiles: cfg.profiles.map((p) => (p.id === profile.id ? { ...p, ...patch } : p)) });

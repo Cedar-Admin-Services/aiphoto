@@ -892,6 +892,8 @@
   "composer.aspectAutoEdit": "與影像 1 相同",
   "composer.resolution": "解析度",
   "composer.quality": "畫質",
+  "composer.model": "模型",
+  "composer.modelDefault": "預設",
   "composer.advancedOverridesLabel_other": "進階設定 · 已自訂 {count} 項",
   "composer.advancedOverriding": "進階設定覆寫了預設值（{list}）",
   "composer.advanced": "進階",

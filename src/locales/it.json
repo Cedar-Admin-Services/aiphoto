@@ -902,6 +902,8 @@
   "composer.aspectAutoEdit": "Come l'immagine 1",
   "composer.resolution": "Risoluzione",
   "composer.quality": "Qualità",
+  "composer.model": "Modello",
+  "composer.modelDefault": "Predefinito",
   "composer.advancedOverridesLabel_one": "Impostazioni avanzate, {count} modifica attiva",
   "composer.advancedOverridesLabel_other": "Impostazioni avanzate, {count} modifiche attive",
   "composer.advancedOverriding": "Avanzate: al posto del preset ({list})",

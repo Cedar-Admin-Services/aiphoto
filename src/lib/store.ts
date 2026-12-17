@@ -9,7 +9,7 @@ import { t } from "./i18n";
 import { inBrowser, isNarrow } from "./platform";
 import { useSyncExternalStore } from "react";
 import { markFresh } from "../components/Cocoon";
-import { api, ApiError, currentUser, isAdmin, setPrivateInputs, subscribe, urls } from "./api";
+import { api, ApiError, currentUser, isAdmin, setMyModel, setPrivateInputs, subscribe, urls } from "./api";
 import { activeLoras, buildRequest, composing, emptyComposer, goneVersions, imageName, isGenericName, macEngineDefaultDue, needsPrompt, newKey, pageOutdated, persistentAdvanced, refFromGen, refFromInput, reviewRequest, stageFitsPreview, starPromptDue, timelineLinks, typedWords, undoTarget, versionLabels, wantsPromptReview, type CompareMode, type Composer, type Ref } from "./logic";
 import { keepLabsIn, labsChanged, labSources, loadLab, type LabStore } from "./layerDoc";
 import type { AppErrorBody, GenerationRecord, GenerationRequest, InputRecord, JobView, LoraItem, MacBenchState, ServerState, StatusResponse } from "./types";
@@ -62,6 +62,8 @@ export interface State {
   connectError: string | null;
   server: { state: ServerState; owned: boolean; error: AppErrorBody | null };
   status: StatusResponse | null;
+  /** The model this account makes images with ([`myModel`]; "" = the shared default). */
+  model: string;
   /** Versions of the open project, in order. */
   session: SessionItem[];
   selected: string | null;
@@ -476,6 +478,7 @@ let state: State = {
   connectError: null,
   server: { state: "stopped", owned: false, error: null },
   status: null,
+  model: "",
   session: [],
   selected: null,
   projectId: newKey(),
@@ -507,6 +510,12 @@ let state: State = {
 };
 
 const listeners = new Set<() => void>();
+
+/** Chooses this account's model (a profile id; "" = the shared default), from the composer or Settings. */
+export function chooseModel(id: string) {
+  setMyModel(id);
+  setState({ model: id });
+}
 
 export function getState() {
   return state;
