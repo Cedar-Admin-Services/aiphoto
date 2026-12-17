@@ -530,6 +530,8 @@ export type MarkColour = (typeof MARK_COLOURS)[number]["name"];
  * picks something that fits). Prompt+ may rewrite it; it sees the marks too. */
 export function marksPrompt(marks: { colour: MarkColour; what: string }[]): string {
   const clauses = marks.map((m) => `${m.what.trim() || "something that fits the scene"} where the ${m.colour} marks are`);
+  // Marks too thin or faint for the colour scan (it samples sparsely): no colour to name.
+  if (!clauses.length) clauses.push("something that fits the scene where the coloured marks are");
   const list = clauses.length > 1 ? `${clauses.slice(0, -1).join(", ")} and ${clauses[clauses.length - 1]}` : clauses[0];
   return `Add ${list}. Draw each one at the size and place of its marks, sitting naturally in the scene with matching perspective and light. Remove all the coloured marks completely. Keep everything else in the image unchanged.`;
 }

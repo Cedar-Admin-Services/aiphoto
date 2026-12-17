@@ -163,6 +163,8 @@ describe("scene edits", () => {
 
   it("names each colour's object in the prompt", () => {
     expect(marksPrompt([{ colour: "red", what: "a green glass bottle" }])).toMatch(/^Add a green glass bottle where the red marks are\. .*Remove all the coloured marks/);
+    // No colour found (a faint or thin mark): never "Add undefined".
+    expect(marksPrompt([])).toMatch(/^Add something that fits the scene where the coloured marks are\. /);
     expect(marksPrompt([
       { colour: "red", what: "a bottle" },
       { colour: "blue", what: "" },
