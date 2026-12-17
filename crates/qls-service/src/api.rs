@@ -2056,6 +2056,12 @@ fn convert_and_add(
                 HfFailure::Keep(msg)
             });
         }
+        // Krea 2: the engine's own tensor names (krea2.rs), before the downloads go.
+        if job.model == qls_core::config::KREA_2 {
+            qls_core::krea2::use_native_names(&c.output).map_err(|e| {
+                HfFailure::Keep(format!("Could not finish the converted model: {e}."))
+            })?;
+        }
         for f in &c.sources {
             let _ = std::fs::remove_file(f);
         }

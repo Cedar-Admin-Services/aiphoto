@@ -559,6 +559,15 @@ impl ServerManager {
             let _ = std::fs::rename(log_path, log_path.with_extension("prev.log"));
         }
         let file = std::fs::File::create(log_path).map_err(|e| fail(AppError::io("create the server log", log_path, e)))?;
+        // A Krea 2 file converted before Kokon wrote the engine's own names gets them now (once).
+        if profile.model == crate::config::KREA_2 {
+            let dit = profile.diffusion_model.clone();
+            match tokio::task::spawn_blocking(move || crate::krea2::use_native_names(&dit)).await {
+                Ok(Ok(true)) => tracing::info!("Krea 2 model renamed to the engine's tensor names"),
+                Ok(Err(e)) => tracing::warn!("could not rename the Krea 2 model's tensors: {e}"),
+                _ => {}
+            }
+        }
         let run_cfg = AppConfig { server_port: port, ..cfg.clone() };
         let args = build_server_args(&run_cfg, profile);
         tracing::info!("starting {} {}", exe.display(), args.join(" "));
