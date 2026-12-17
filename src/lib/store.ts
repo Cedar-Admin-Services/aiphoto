@@ -10,7 +10,7 @@ import { inBrowser, isNarrow } from "./platform";
 import { useSyncExternalStore } from "react";
 import { markFresh } from "../components/Cocoon";
 import { api, ApiError, currentUser, isAdmin, setMyModel, setPrivateInputs, subscribe, urls } from "./api";
-import { activeLoras, buildRequest, composing, emptyComposer, goneVersions, imageName, isGenericName, macEngineDefaultDue, needsPrompt, newKey, pageOutdated, persistentAdvanced, refFromGen, refFromInput, reviewRequest, stageFitsPreview, starPromptDue, timelineLinks, typedWords, undoTarget, versionLabels, wantsPromptReview, type CompareMode, type Composer, type Ref } from "./logic";
+import { activeLoras, buildRequest, composing, emptyComposer, goneVersions, imageName, isGenericName, macEngineDefaultDue, needsPrompt, newKey, pageOutdated, persistentAdvanced, refFromGen, refFromInput, reviewRequest, sendable, stageFitsPreview, starPromptDue, timelineLinks, typedWords, undoTarget, versionLabels, wantsPromptReview, type CompareMode, type Composer, type Ref } from "./logic";
 import { keepLabsIn, labsChanged, labSources, loadLab, type LabStore } from "./layerDoc";
 import type { AppErrorBody, GenerationRecord, GenerationRequest, InputRecord, JobView, LoraItem, MacBenchState, ServerState, StatusResponse } from "./types";
 
@@ -1319,10 +1319,11 @@ export function addResult(g: GenerationRecord) {
 export async function submitComposer() {
   const s = getState();
   if (s.review) return;
-  if (wantsPromptReview(s.composer)) return startPromptReview();
-  const target = composing(s.composer) ? undefined : s.composer.refs[0]?.source;
+  const composer = sendable(s.composer, enhancerAvailable(s));
+  if (wantsPromptReview(composer)) return startPromptReview();
+  const target = composing(composer) ? undefined : composer.refs[0]?.source;
   const parent = target?.startsWith("gen:") ? target.slice(4) : null;
-  const req: GenerationRequest = { ...buildRequest(s.composer, parent), loras: activeLoras(s.composer, s.loras) };
+  const req: GenerationRequest = { ...buildRequest(composer, parent), loras: activeLoras(composer, s.loras) };
   // Made from the layers lab: a step, out of the gallery (only the image saved from the lab shows).
   if (s.overlay === "layers" || isLabStep(target)) req.hidden = true;
   if (!typedWords(s.composer) && needsPrompt(s.composer)) {

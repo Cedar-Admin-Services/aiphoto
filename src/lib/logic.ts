@@ -183,6 +183,12 @@ export function wantsPromptReview(c: Composer): boolean {
   return c.enhanceReview;
 }
 
+/** The composer as it is sent: Prompt+ off when the engine can't write prompts (its switch is
+ * hidden then, but a saved "on" would still start a review the engine fails). */
+export function sendable(c: Composer, canEnhance: boolean): Composer {
+  return c.enhance && !canEnhance ? { ...c, enhance: false } : c;
+}
+
 /** The request that only writes the prompt (Prompt+ review). */
 export function reviewRequest(c: Composer): GenerationRequest {
   return { ...buildRequest(c), enhance: true, enhance_only: true };

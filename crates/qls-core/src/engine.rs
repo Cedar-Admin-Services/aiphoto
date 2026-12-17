@@ -1764,7 +1764,7 @@ impl Engine {
     /// on the job: the lab then offers the safe defaults to check). Errors only for a cancel.
     async fn read_scene(&self, id: &str, client: &SdcppClient, caps: &Capabilities, name: &str, images: &[String], seed: i64) -> AppResult<Option<crate::scene::SceneReading>> {
         if !caps.text_generation {
-            self.update(id, |j| j.view.notes.push("This inference engine cannot read the scene (update it in Setup).".into()));
+            self.update(id, |j| j.view.notes.push("This inference engine cannot read the scene.".into()));
             return Ok(None);
         }
         let Some(image) = images.first() else { return Ok(None) };
@@ -1805,7 +1805,7 @@ impl Engine {
             return Ok(Some(done));
         }
         if !caps.text_generation {
-            self.update(id, |j| j.view.notes.push("This inference engine has no prompt enhancer (update it in Setup); your prompt was used as written.".into()));
+            self.update(id, |j| j.view.notes.push("This inference engine has no prompt enhancer; your prompt was used as written.".into()));
             return Ok(None);
         }
         self.update(id, |j| {

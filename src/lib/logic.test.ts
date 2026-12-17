@@ -11,7 +11,7 @@ import {
   whatsNewDue,
   macBenchProgress,
   dayGroup, isGenericName, placeInCanvas, projectTitle, typedWords, withActionVerb,
-  activeLoras, activeOverrides, buildRequest, composing, editing, reviewRequest, wantsPromptReview, toggleLora, MAX_LORAS, jobPercent, compareBase, composerFromRecord, diffPixels, emptyComposer, expansionPixels, expansionPreset, jobLabel, jobSecondsLeft, lutInfo, moveRef, needsPrompt, normalizeQuality, persistentAdvanced, pipelineSummary,
+  activeLoras, activeOverrides, buildRequest, composing, editing, reviewRequest, sendable, wantsPromptReview, toggleLora, MAX_LORAS, jobPercent, compareBase, composerFromRecord, diffPixels, emptyComposer, expansionPixels, expansionPreset, jobLabel, jobSecondsLeft, lutInfo, moveRef, needsPrompt, normalizeQuality, persistentAdvanced, pipelineSummary,
   planPipeline, remainingSeconds, sizeForWidth, timeAgo, upscaleRequest, upscaleTargets, versionLabels, type JobClock, type Ref,
   neighbourAfterRemoval, pageOutdated, previewIndex, starPromptDue, STAR_PROMPT_AFTER, formatBytes, isHfRepoLink, formatDuration, installItemShort, installItemText, installProgress, installStep, installTimeLeft, timelineLinks, undoTarget, aspectLabel, parseRatio, sizeForRatio, sizeForLongSide, expandToRatio, expandToSize, arcLayout,
   goneVersions, moreLikeThisRequest, MORE_LIKE_THIS, PREVIEW_SIDE, stageFitsPreview, viewerWantsFull,
@@ -162,6 +162,10 @@ describe("buildRequest", () => {
     const remove = { ...emptyComposer(), enhance: true, enhanceReview: false, refs: [ref(1)], mask: { inputId: "m", refKey: "k1" }, inpaintAction: "remove" as const };
     expect(wantsPromptReview(remove)).toBe(true);
     expect(wantsPromptReview({ ...remove, enhance: false })).toBe(false);
+    // An engine without a prompt writer: Prompt+ is off, whatever was saved.
+    expect(wantsPromptReview(sendable(remove, false))).toBe(false);
+    expect(sendable(remove, true)).toBe(remove);
+    expect(buildRequest(sendable({ ...remove, prompt: "the lamp" }, false)).enhance).toBeFalsy();
     // Typed words follow the user's choice (write, or review first).
     expect(wantsPromptReview({ ...remove, prompt: "the lamp" })).toBe(false);
     expect(wantsPromptReview({ ...remove, prompt: "the lamp", enhanceReview: true })).toBe(true);
