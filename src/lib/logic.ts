@@ -189,6 +189,14 @@ export function sendable(c: Composer, canEnhance: boolean): Composer {
   return c.enhance && !canEnhance ? { ...c, enhance: false } : c;
 }
 
+/** Whether a finished job's results reached this page. Another account's job arrives without
+ * them (`redacted`): its pending version in a shared project is left for the service, which adds
+ * the images itself (`projects.rs` `job_done`). Swapping it for "no results" and saving would tell
+ * the service this page removed them, and they would vanish from the project on every device. */
+export function resultsArrived(job: Pick<JobView, "status" | "redacted">): boolean {
+  return job.status === "done" && !job.redacted;
+}
+
 /** The request that only writes the prompt (Prompt+ review). */
 export function reviewRequest(c: Composer): GenerationRequest {
   return { ...buildRequest(c), enhance: true, enhance_only: true };

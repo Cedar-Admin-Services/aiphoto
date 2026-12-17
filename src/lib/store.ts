@@ -10,7 +10,7 @@ import { inBrowser, isNarrow } from "./platform";
 import { useSyncExternalStore } from "react";
 import { markFresh } from "../components/Cocoon";
 import { api, ApiError, currentUser, isAdmin, setMyModel, setPrivateInputs, subscribe, urls } from "./api";
-import { activeLoras, buildRequest, composing, emptyComposer, goneVersions, imageName, isGenericName, macEngineDefaultDue, needsPrompt, newKey, pageOutdated, persistentAdvanced, refFromGen, refFromInput, reviewRequest, sendable, stageFitsPreview, starPromptDue, timelineLinks, typedWords, undoTarget, versionLabels, wantsPromptReview, type CompareMode, type Composer, type Ref } from "./logic";
+import { activeLoras, buildRequest, composing, emptyComposer, goneVersions, imageName, isGenericName, macEngineDefaultDue, needsPrompt, newKey, pageOutdated, persistentAdvanced, refFromGen, refFromInput, resultsArrived, reviewRequest, sendable, stageFitsPreview, starPromptDue, timelineLinks, typedWords, undoTarget, versionLabels, wantsPromptReview, type CompareMode, type Composer, type Ref } from "./logic";
 import { keepLabsIn, labsChanged, labSources, loadLab, type LabStore } from "./layerDoc";
 import type { AppErrorBody, GenerationRecord, GenerationRequest, InputRecord, JobView, LoraItem, MacBenchState, ServerState, StatusResponse } from "./types";
 
@@ -707,6 +707,12 @@ function onJob(job: JobView) {
   const prev = getState().jobs[job.id];
   if (job.status === "failed" && prev?.status !== "failed" && isMissingModel(job.error) && job.finished_at && Date.now() - Date.parse(job.finished_at) < 60_000) {
     openModelSetup(job.error);
+  }
+  // Another account's job (an admin working in this project, say) comes without its images: the
+  // service adds them to the project, and this page hears that change (see `resultsArrived`).
+  if (job.status === "done" && !resultsArrived(job)) {
+    setState((s) => ({ jobs: { ...s.jobs, [job.id]: job } }));
+    return;
   }
   // Results replacing a version in progress of the open project hatch out of the cocoon when
   // first shown (marked before the state change renders them).

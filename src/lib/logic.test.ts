@@ -14,7 +14,7 @@ import {
   activeLoras, activeOverrides, buildRequest, composing, editing, reviewRequest, sendable, wantsPromptReview, toggleLora, MAX_LORAS, jobPercent, compareBase, composerFromRecord, diffPixels, emptyComposer, expansionPixels, expansionPreset, jobLabel, jobSecondsLeft, lutInfo, moveRef, needsPrompt, normalizeQuality, persistentAdvanced, pipelineSummary,
   planPipeline, remainingSeconds, sizeForWidth, timeAgo, upscaleRequest, upscaleTargets, versionLabels, type JobClock, type Ref,
   neighbourAfterRemoval, pageOutdated, previewIndex, starPromptDue, STAR_PROMPT_AFTER, formatBytes, isHfRepoLink, formatDuration, installItemShort, installItemText, installProgress, installStep, installTimeLeft, timelineLinks, undoTarget, aspectLabel, parseRatio, sizeForRatio, sizeForLongSide, expandToRatio, expandToSize, arcLayout,
-  goneVersions, moreLikeThisRequest, MORE_LIKE_THIS, PREVIEW_SIDE, stageFitsPreview, viewerWantsFull,
+  goneVersions, resultsArrived, moreLikeThisRequest, MORE_LIKE_THIS, PREVIEW_SIDE, stageFitsPreview, viewerWantsFull,
 } from "./logic";
 import type { GenerationRecord, InstallItem, JobView, LoraItem, Plan } from "./types";
 
@@ -280,6 +280,15 @@ describe("job labels are truthful", () => {
     expect(jobLabel({ ...base, status: "enhancing_prompt", stage: null, step: null })).toBe("Writing the prompt");
     expect(jobLabel({ ...base, stage: "upscaling", step: null })).toBe("Upscaling");
     expect(jobLabel({ ...base, stage: "upscaling", step: [2, 6], image: [1, 2] })).toBe("Upscaling · 2/6 · 1/2");
+  });
+});
+
+describe("a finished job in a project two accounts work in", () => {
+  it("leaves another account's job to the service, which adds its images", () => {
+    expect(resultsArrived({ status: "done" })).toBe(true);
+    // Redacted: "no results" means "not yours to see", not "nothing was made".
+    expect(resultsArrived({ status: "done", redacted: true })).toBe(false);
+    expect(resultsArrived({ status: "running" })).toBe(false);
   });
 });
 
