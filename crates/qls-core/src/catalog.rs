@@ -493,7 +493,7 @@ pub enum DitUpdate {
 }
 
 /// [`DitUpdate`] for the active model; None when it already uses the Q4_K_M or the user chose
-/// another file (their choice: no offer).
+/// another file (their choice: no offer). Models added from Hugging Face keep their files.
 pub fn dit_update(cfg: &crate::config::AppConfig) -> Option<DitUpdate> {
     dit_update_with(cfg, crate::modelfile::is_old_turbo_q4k)
 }
@@ -504,7 +504,7 @@ fn dit_update_with(cfg: &crate::config::AppConfig, is_old: impl Fn(&Path) -> boo
     if p.is_official() {
         (p.diffusion_model == TURBO_Q4_K.path(&cfg.sdcpp_dir)).then_some(DitUpdate::Official)
     } else {
-        is_old(&p.diffusion_model).then_some(DitUpdate::Own)
+        (p.id == crate::config::USER_PROFILE_ID && is_old(&p.diffusion_model)).then_some(DitUpdate::Own)
     }
 }
 

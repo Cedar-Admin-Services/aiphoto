@@ -706,9 +706,11 @@ impl AppConfig {
         self.profiles.iter().find(|p| p.id == USER_PROFILE_ID)
     }
 
-    /// Keeps the invariants every saved config has: the official profile exists and points to
-    /// the official files of the configured folder and preset (its tuning is kept), every
-    /// other profile is the user's, and the active profile exists.
+    /// Keeps the invariants every saved config has: there is a model, the official profile (if
+    /// there) points to the official files of the configured folder and preset (its tuning is
+    /// kept), every other profile is the user's, and the active profile exists. Models are added
+    /// from Hugging Face links (Settings → Models); the official files stand in only when there
+    /// is no model at all, so the app always has one to run.
     pub fn normalize(&mut self) {
         // A prompt equal to the built-in one is saved as "" so it follows future defaults.
         for (custom, default) in [
@@ -740,10 +742,14 @@ impl AppConfig {
                 official.capabilities = p.capabilities.clone();
                 *p = official;
             }
-            None => self.profiles.insert(0, official),
+            None => {
+                if self.profiles.is_empty() {
+                    self.profiles.push(official);
+                }
+            }
         }
         if !self.profiles.iter().any(|p| p.id == self.active_profile) {
-            self.active_profile = OFFICIAL_PROFILE_ID.into();
+            self.active_profile = self.profiles[0].id.clone();
         }
     }
 
@@ -780,9 +786,11 @@ impl AppConfig {
         self.active_profile = USER_PROFILE_ID.into();
     }
 
-    /// The active model uses the texture-fix VAE (#21).
+    /// The active model uses the texture-fix VAE (#21), or is not Qwen-Image (its VAE is its own:
+    /// nothing to switch).
     pub fn uses_improved_vae(&self) -> bool {
-        self.profile().vae.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::catalog::VAE.file_name()))
+        let p = self.profile();
+        p.model != QWEN_IMAGE_21 || p.vae.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::catalog::VAE.file_name()))
     }
 
     /// Makes the active model use the texture-fix VAE in the app's folder, once downloaded. The
@@ -791,7 +799,7 @@ impl AppConfig {
     pub fn use_improved_vae(&mut self) {
         let vae = crate::catalog::VAE.path(&self.sdcpp_dir);
         let active = self.active_profile.clone();
-        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == active && !p.is_official()) {
+        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == active && !p.is_official() && p.model == QWEN_IMAGE_21) {
             p.vae = vae;
         }
         self.normalize();
@@ -809,8 +817,12 @@ impl AppConfig {
         self.normalize();
     }
 
-    /// Makes the official files the active model (they may still need downloading).
+    /// Makes the official files the active model (they may still need downloading): Setup,
+    /// when it installs them.
     pub fn use_official(&mut self) {
+        if !self.profiles.iter().any(|p| p.id == OFFICIAL_PROFILE_ID) {
+            self.profiles.insert(0, ModelProfile::official(&self.sdcpp_dir, self.preset()));
+        }
         self.normalize();
         self.active_profile = OFFICIAL_PROFILE_ID.into();
     }
@@ -1258,24 +1270,38 @@ mod tests {
     }
 
     #[test]
-    fn official_profile_is_added_but_not_forced() {
+    fn official_profile_stands_in_only_without_models() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.json");
         let old = r#"{"schemaVersion":4,"sdcppDir":"D:\\sd","activeProfile":"uc","profiles":[{"id":"uc","displayName":"UC","diffusionModel":"D:\\sd\\uc.gguf"}]}"#;
         std::fs::write(&p, old).unwrap();
         let c = AppConfig::load_from(&p);
         assert_eq!(c.active_profile, "uc", "the user's choice stays active");
-        let off = c.profiles.iter().find(|p| p.id == OFFICIAL_PROFILE_ID).unwrap();
-        // Catalog paths are joined per component, so the separator is the platform's own.
-        let sd = |f: &str| crate::catalog::join_rel(Path::new(r"D:\sd"), &format!("models/qwen21/{f}"));
-        assert_eq!(off.diffusion_model, sd("qwen-image-2.1-turbo-Q4_K_M.gguf"));
-        // Saved again, nothing is added twice.
+        assert_eq!(c.profiles.len(), 1, "models come from Hugging Face links: the official one is not added");
+        // Saved again, still the user's model only.
         c.save_to(&p).unwrap();
-        assert_eq!(AppConfig::load_from(&p).profiles.len(), 2);
-        // A file without profiles uses its own folder and preset.
+        assert_eq!(AppConfig::load_from(&p).profiles.len(), 1);
+        // Removed, the official model stays removed; the first model becomes the default.
+        let mut c = AppConfig::default();
+        c.profiles.push(ModelProfile { id: "hf-x".into(), ..ModelProfile::official(&c.sdcpp_dir, c.preset()) });
+        c.profiles.retain(|p| p.id != OFFICIAL_PROFILE_ID);
+        c.normalize();
+        assert_eq!((c.profiles.len(), c.active_profile.as_str()), (1, "hf-x"));
+        // A file without profiles uses its own folder and preset: the app always has a model.
+        let sd = |f: &str| crate::catalog::join_rel(Path::new(r"D:\sd"), &format!("models/qwen21/{f}"));
         std::fs::write(&p, r#"{"sdcppDir":"D:\\sd","hardwarePreset":"24gb"}"#).unwrap();
         let c = AppConfig::load_from(&p);
         assert_eq!(c.profile().diffusion_model, sd("qwen-image-2.1-turbo-Q4_K_M.gguf"));
+        let mut c = AppConfig { profiles: vec![], ..c };
+        c.normalize();
+        assert_eq!(c.profile().id, OFFICIAL_PROFILE_ID);
+        // Another model keeps its own VAE: no Qwen decoder offered or put in its place.
+        let vae = std::path::PathBuf::from("ideogram-vae.safetensors");
+        c.profiles = vec![ModelProfile { id: "hf-i".into(), model: IDEOGRAM_46.into(), vae: vae.clone(), ..ModelProfile::official(&c.sdcpp_dir, c.preset()) }];
+        c.normalize();
+        assert!(c.uses_improved_vae());
+        c.use_improved_vae();
+        assert_eq!(c.profile().vae, vae);
     }
 
     #[test]

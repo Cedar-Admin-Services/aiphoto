@@ -1802,12 +1802,9 @@ async fn models_hf_add(
     }
     let cfg = s.engine.config();
     let dir = cfg.sdcpp_dir.clone();
-    let official = cfg
-        .profiles
-        .iter()
-        .find(|p| p.id == OFFICIAL_PROFILE_ID)
-        .cloned()
-        .ok_or_else(|| AppError::internal("no official profile"))?;
+    // The shared files (Qwen3-VL text encoder, its vision file, Qwen-Image's VAE) are where
+    // the official model keeps them, whether or not it is in the list.
+    let official = qls_core::config::ModelProfile::official(&cfg.sdcpp_dir, cfg.preset());
     let vram = s.engine.vram_mib();
     let mut name = b.name.trim().to_string();
     let link = |l: &Option<String>| {
@@ -1914,33 +1911,22 @@ async fn models_hf_add(
         .into());
     }
     let has = |r: Role| files.iter().any(|f| f.role == r);
-    // Files without a link: the official ones, which must be downloaded already. Ideogram 4.6
-    // uses the same Qwen3-VL text encoder, without the vision file.
+    // Files without a link: the shared ones, downloaded with the model when missing (from
+    // Hugging Face, checked like the official files). Ideogram 4.6 uses the same Qwen3-VL text
+    // encoder, without the vision file.
     let ideogram = model == qls_core::config::IDEOGRAM_46;
-    let mut needed = vec![];
+    let mut shared = vec![];
     if !has(Role::Vae) {
-        needed.push(official.vae.clone());
+        shared.push(catalog::official_vae(&dir));
     }
     if !has(Role::TextEncoder) {
-        needed.push(official.text_encoder.clone());
+        shared.push(cfg.preset().text_encoder);
         if !ideogram {
-            needed.extend(official.vision_projector.clone());
+            shared.push(catalog::VISION_PROJECTOR);
         }
     }
-    if needed.iter().any(|p| !p.is_file()) {
-        return Err(AppError::invalid("The official model's files are not all downloaded. Set up the official model first, or give a link for every file.").into());
-    }
-    let downloads = files
-        .iter()
-        .map(|f| {
-            f.file.download_to(
-                &f.dest,
-                &format!("{name}: {}", f.role.label()),
-                f.size,
-                &f.sha256,
-            )
-        })
-        .collect();
+    let mut downloads: Vec<catalog::Download> = shared.into_iter().filter(|d| !d.is_present(&dir)).collect();
+    downloads.extend(files.iter().map(|f| f.file.download_to(&f.dest, &format!("{name}: {}", f.role.label()), f.size, &f.sha256)));
     let taken: Vec<&str> = cfg.profiles.iter().map(|p| p.id.as_str()).collect();
     let id = hf::profile_id(&name, &taken);
     *s.engine.hf_add.lock().unwrap() = hf::AddStatus {

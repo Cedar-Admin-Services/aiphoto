@@ -52,7 +52,7 @@ export function StatusIndicator({ quiet = false }: { quiet?: boolean }) {
       className="status"
       title={title}
       onClick={() => {
-        if (server.state === "error" && isMissingModel(server.error)) openModelSetup();
+        if (server.state === "error" && isMissingModel(server.error)) openModelSetup(server.error);
         else if (server.state === "error") setState({ overlay: "settings" });
         else if (server.state === "stopped" && connected) api.startBackend().then(refreshStatus, toastError);
       }}

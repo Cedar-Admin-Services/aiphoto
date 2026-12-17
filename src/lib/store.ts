@@ -561,9 +561,12 @@ export function toastError(e: unknown) {
   pushToast({ id: newKey(), message: body.message, suggestion: body.suggestion, detail: body.detail, kind: "error" });
 }
 
-/** Opens Setup (also over a finished setup): to fix missing model files, or to choose own files. */
-export function openModelSetup(mode: "own" | "official" | null = null) {
-  setState({ overlay: null, needsSetup: true, setupMode: mode });
+/** Something the server needs is missing (`error`): the engine opens Setup, which installs it; a model
+ * file opens Settings → Models, where models are added from Hugging Face links. */
+export function openModelSetup(error?: unknown) {
+  const message = error && typeof error === "object" && "message" in error ? String((error as { message: unknown }).message) : "";
+  if (/sd-server was not found|Mac engine was not found/.test(message)) setState({ overlay: null, needsSetup: true, setupMode: null });
+  else openSettings("models");
 }
 
 /** The engine or a model file is missing (drive not connected, moved, deleted). */
@@ -703,7 +706,7 @@ function onJob(job: JobView) {
   // it (only for a job that just failed, not old ones listed again after reconnecting).
   const prev = getState().jobs[job.id];
   if (job.status === "failed" && prev?.status !== "failed" && isMissingModel(job.error) && job.finished_at && Date.now() - Date.parse(job.finished_at) < 60_000) {
-    openModelSetup();
+    openModelSetup(job.error);
   }
   // Results replacing a version in progress of the open project hatch out of the cocoon when
   // first shown (marked before the state change renders them).
@@ -1296,7 +1299,7 @@ export async function submitRequest(req: GenerationRequest): Promise<string | nu
     return job.id;
   } catch (e) {
     // The prompt and images stay in the composer: once the files are back, Generate again.
-    if (isMissingModel(e)) openModelSetup();
+    if (isMissingModel(e)) openModelSetup(e);
     toastError(e);
     return null;
   }
@@ -1346,7 +1349,7 @@ async function startPromptReview() {
     const job = await api.submit(req);
     setState((st) => ({ jobs: { ...st.jobs, [job.id]: job }, review: { jobId: job.id, prompt: st.composer.prompt } }));
   } catch (e) {
-    if (isMissingModel(e)) openModelSetup();
+    if (isMissingModel(e)) openModelSetup(e);
     toastError(e);
   }
 }

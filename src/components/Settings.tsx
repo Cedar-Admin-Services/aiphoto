@@ -1,4 +1,4 @@
-import { Activity, Copy, Cpu, Download, FolderOpen, HardDrive, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, UserRound, Users as UsersIcon, X } from "lucide-react";
+import { Activity, Copy, Cpu, FolderOpen, HardDrive, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, UserRound, Users as UsersIcon, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, isAdmin, myModel } from "../lib/api";
@@ -6,7 +6,7 @@ import { HfModels } from "./HfModels";
 import { AccountSettings, UsersSettings } from "./Users";
 import { native } from "../lib/native";
 import { inBrowser } from "../lib/platform";
-import { chooseModel, getState, openModelSetup, refreshStatus, setState, startTour, toastError, toastInfo, useStore } from "../lib/store";
+import { chooseModel, getState, refreshStatus, setState, startTour, toastError, toastInfo, useStore } from "../lib/store";
 import { formatBytes, macBenchProgress } from "../lib/logic";
 import { setThemeChoice, themeChoice, type ThemeChoice } from "../lib/theme";
 import { LANGUAGES, langChoice, setLangChoice, systemLang, t, type LangChoice } from "../lib/i18n";
@@ -14,7 +14,7 @@ import { LoraSettings } from "./LoraSettings";
 import { RemoteAccess } from "./RemoteAccess";
 import { UpscalerControls } from "./Upscalers";
 import { WHATS_NEW_VERSION } from "./WhatsNew";
-import type { AppConfig, Check, InstallStatus, MacBenchState, ModelProfile, ModelsStatus, SetupReport, TextEncoderPlacement } from "../lib/types";
+import type { AppConfig, Check, MacBenchState, SetupReport, TextEncoderPlacement } from "../lib/types";
 import { IconButton, Seg, Switch } from "./ui";
 import { autoCheckEnabled, checkForUpdate } from "../lib/updates";
 
@@ -251,8 +251,6 @@ export function Settings() {
   }, [cfg, tab]);
   const [devices, setDevices] = useState<[string, string][]>([]);
   const [upscaler, setUpscaler] = useState<Check | null>(null);
-  // The saved model setup: what is missing, whether the official files are downloaded.
-  const [ms, setMs] = useState<ModelsStatus | null>(null);
   const [legacy, setLegacy] = useState<{ files: string[]; bytes: number } | null>(null);
   const [dirty, setDirty] = useState(false);
   // The model this person makes images with (kept in this browser, applies at once).
@@ -272,7 +270,6 @@ export function Settings() {
       },
       () => {},
     );
-    api.models().then(setMs, () => {});
   }, []);
   // Upscaler files not in use, keeping the model chosen here even before Save.
   const draftModel = cfg?.upscalerModel;
@@ -290,34 +287,6 @@ export function Settings() {
       toastError(e);
     }
   };
-
-  // Switching to the new VAE (#21) or the Q4_K_M image model: download, then the service swaps it and deletes the old
-  // file from Kokon's folder (never the user's own).
-  const [vaeProgress, setVaeProgress] = useState<number | null>(null);
-  const [ditProgress, setDitProgress] = useState<number | null>(null);
-  const switchFile = async (start: () => Promise<InstallStatus>, setProgress: (p: number | null) => void, done: string) => {
-    try {
-      let st = await start();
-      setProgress(0);
-      while (st.running) {
-        await new Promise((r) => window.setTimeout(r, 700));
-        st = await api.installStatus();
-        const total = st.items.reduce((a, i) => a + i.size, 0);
-        setProgress(total ? st.items.reduce((a, i) => a + i.received, 0) / total : 0);
-      }
-      const failed = st.items.find((i) => i.state === "failed");
-      if (failed) toastError(new Error(t("settings.downloadFailedNamed", { name: failed.label, error: failed.error ?? "" })));
-      else if (st.complete) toastInfo(done);
-      api.models().then(setMs, () => {});
-      api.config().then(setCfg, () => {});
-    } catch (e) {
-      toastError(e);
-    } finally {
-      setProgress(null);
-    }
-  };
-  const improveVae = () => switchFile(api.improveVae, setVaeProgress, t("settings.newDecoderInUse"));
-  const newImageModel = () => switchFile(api.newImageModel, setDitProgress, t("settings.newImageModelInUse"));
 
   // Leaving with unsaved changes asks first (people forgot Save): `then` runs after Save or
   // Discard, Cancel stays here.
@@ -351,7 +320,6 @@ export function Settings() {
     chooseModel(id);
     setMine(id);
   };
-  const setProfile = (patch: Partial<ModelProfile>) => set({ profiles: cfg.profiles.map((p) => (p.id === profile.id ? { ...p, ...patch } : p)) });
   // Upscaler options apply at once, like in the Advanced menu: saved on top of the stored
   // settings (other unsaved fields stay a draft) and mirrored in the draft, so Save keeps them.
   const applyNow = async (patch: Partial<AppConfig>) => {
@@ -577,18 +545,6 @@ export function Settings() {
 
           {tab === "models" && (
             <>
-              <div className="setting-card">
-                <div className="setting-card-text">
-                  <strong>{t("settings.modelSetup")}</strong>
-                  <span className="muted">{t("settings.modelSetupText")}</span>
-                </div>
-                <button
-                  className="btn primary"
-                  onClick={() => leave(() => setState({ overlay: null, needsSetup: true }))}
-                >
-                  <Download size={15} /> {t("settings.setUpModels")}
-                </button>
-              </div>
               <PathField label={t("settings.sdcppFolder")} value={cfg.sdcppDir} folder onChange={(v) => set({ sdcppDir: v })} />
               {cfg.profiles.length > 1 ? (
                 <label className="field-row">
@@ -605,104 +561,7 @@ export function Settings() {
                 <span className="muted">{t("settings.modelNamed", { name: profile.displayName })}</span>
               )}
               {cfg.profiles.length > 1 && <span className="muted">{t("settings.modelDefaultHelp")}</span>}
-              {profile.source === "official" ? (
-                // The official files follow the install folder and preset; own files get their own profile.
-                <div className="setting-card">
-                  <div className="setting-card-text">
-                    <strong>{t("settings.officialModel")}</strong>
-                    <span className="muted">
-                      {ms === null
-                        ? t("settings.officialModelText")
-                        : ms.official_installed
-                          ? t("settings.officialModelDownloaded")
-                          : t("settings.officialModelNotDownloaded")}
-                    </span>
-                    <details className="model-files">
-                      <summary>{t("settings.files")}</summary>
-                      {[profile.diffusionModel, profile.vae, profile.textEncoder, profile.visionProjector].filter(Boolean).map((p) => (
-                        <span key={p}>{p}</span>
-                      ))}
-                    </details>
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {ms && !ms.official_installed && (
-                      <button
-                        className="btn primary"
-                        onClick={() => {
-                          if (dirty && !window.confirm(t("settings.discardOpenSetup"))) return;
-                          openModelSetup("official");
-                        }}
-                      >
-                        <Download size={15} /> {t("settings.downloadEllipsis")}
-                      </button>
-                    )}
-                    {!inBrowser && (
-                      <button
-                        className="btn"
-                        onClick={() => {
-                          if (dirty && !window.confirm(t("settings.discardOwnFiles"))) return;
-                          openModelSetup("own");
-                        }}
-                      >
-                        <FolderOpen size={15} /> {t("settings.useOwnFiles")}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <span className="muted">{t("settings.ownFilesText")}</span>
-                  <PathField label={t("settings.diffusionModel")} value={profile.diffusionModel} onChange={(v) => setProfile({ diffusionModel: v })} />
-                  <PathField label={t("settings.vae")} value={profile.vae} onChange={(v) => setProfile({ vae: v })} />
-                  <PathField label={t("settings.textEncoderFile")} value={profile.textEncoder} onChange={(v) => setProfile({ textEncoder: v })} />
-                  <PathField label={t("settings.visionProjector")} value={profile.visionProjector ?? ""} onChange={(v) => setProfile({ visionProjector: v || null })} />
-                </>
-              )}
               <HfModels profiles={cfg.profiles} onChanged={reloadProfiles} />
-              {ms?.dit.update && (
-                <div className="setting-card">
-                  <div className="setting-card-text">
-                    <strong>{t("settings.imageModelFile")}</strong>
-                    <span className="muted">
-                      {ms.dit.update === "official"
-                        ? t("settings.imageModelUpdateOfficial")
-                        : t("settings.imageModelUpdateOwn")}
-                    </span>
-                    {ditProgress !== null && (
-                      <div className="progress" style={{ marginTop: 6 }}>
-                        <i style={{ width: `${ditProgress * 100}%` }} />
-                      </div>
-                    )}
-                  </div>
-                  <button className="btn primary" disabled={ditProgress !== null || vaeProgress !== null || dirty} title={dirty ? t("settings.saveOrDiscardFirst") : undefined} onClick={newImageModel}>
-                    <Download size={15} /> {ditProgress !== null ? t("settings.percent", { percent: Math.floor(ditProgress * 100) }) : ms.dit.download_bytes ? t("settings.switchSize", { size: formatBytes(ms.dit.download_bytes) }) : t("settings.switch")}
-                  </button>
-                </div>
-              )}
-              {ms && (
-                <div className="setting-card">
-                  <div className="setting-card-text">
-                    <strong>{t("settings.imageDecoder")}</strong>
-                    <span className="muted">
-                      {ms.vae.improved
-                        ? t("settings.decoderImproved")
-                        : profile.source === "official"
-                          ? t("settings.decoderUpdateOfficial")
-                          : t("settings.decoderUpdateOwn")}
-                    </span>
-                    {vaeProgress !== null && (
-                      <div className="progress" style={{ marginTop: 6 }}>
-                        <i style={{ width: `${vaeProgress * 100}%` }} />
-                      </div>
-                    )}
-                  </div>
-                  {!ms.vae.improved && (
-                    <button className="btn primary" disabled={vaeProgress !== null || ditProgress !== null || dirty} title={dirty ? t("settings.saveOrDiscardFirst") : undefined} onClick={improveVae}>
-                      <Download size={15} /> {vaeProgress !== null ? t("settings.percent", { percent: Math.floor(vaeProgress * 100) }) : ms.vae.download_bytes ? t("settings.switchSize", { size: formatBytes(ms.vae.download_bytes) }) : t("settings.switch")}
-                    </button>
-                  )}
-                </div>
-              )}
               <UpscalerControls
                 model={cfg.upscalerModel}
                 blend={cfg.upscaleBlend}
