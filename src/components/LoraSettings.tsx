@@ -1,7 +1,7 @@
 import { CircleAlert, Download, Paperclip, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
-import { formatBytes, MAX_LORAS } from "../lib/logic";
+import { formatBytes } from "../lib/logic";
 import { native } from "../lib/native";
 import { t } from "../lib/i18n";
 import { inBrowser } from "../lib/platform";
@@ -239,14 +239,6 @@ export function LoraSettings({ focus }: { focus?: string }) {
   const unassigned = loras.filter((l) => !l.model || (profiles.length > 0 && !known.has(l.model)));
   return (
     <>
-      <div className="setting-card">
-        <div className="setting-card-text">
-          <strong>{t("lora.title")}</strong>
-          <span className="muted">{t("lora.intro", { max: MAX_LORAS })}</span>
-        </div>
-      </div>
-      <span className="muted">{t("lora.betaNote")}</span>
-      <span className="muted">{t("lora.turboNote")}</span>
       {profiles.map((p) => (
         <ModelLoras key={p.id} profile={p} loras={loras.filter((l) => l.model === p.id)} download={download} onDownload={(link) => startDownload(link, p.id)} />
       ))}
