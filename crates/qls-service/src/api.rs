@@ -155,7 +155,9 @@ pub fn router(state: Arc<AppState>, lan: bool) -> Router {
         .route("/provenance/check", post(check_provenance))
         .layer(DefaultBodyLimit::max(210 * 1024 * 1024))
         // Streamed to disk (`loras_upload` caps it): LoRAs reach 1-2 GB.
-        .merge(Router::new().route("/loras/upload", post(loras_upload)).layer(DefaultBodyLimit::disable()));
+        .merge(Router::new().route("/loras/upload", post(loras_upload)).layer(DefaultBodyLimit::disable()))
+        .route("/skills", get(skills_list))
+        .merge(Router::new().route("/skills/{family}", post(skills_attach).delete(skills_remove)).layer(DefaultBodyLimit::max(qls_core::skills::MAX_FILE + 1024)));
     Router::new()
         .route("/api/v1/ping", get(ping))
         .route("/api/v1/auth/session", get(web::session))
@@ -1330,6 +1332,38 @@ async fn loras_update(State(s): St, AxPath(id): AxPath<String>, Json(b): Json<Lo
 async fn loras_remove(State(s): St, AxPath(id): AxPath<String>) -> ApiResult<Json<Value>> {
     s.engine.remove_lora(&id)?;
     Ok(Json(json!({ "removed": id })))
+}
+
+/// Every model family Kokon knows with the skill attached for it (Settings → Skills).
+async fn skills_list(State(s): St) -> Json<Value> {
+    let cfg = s.engine.config();
+    let skills = qls_core::skills::list(&cfg);
+    let families: Vec<Value> = [qls_core::config::QWEN_IMAGE_21, qls_core::config::IDEOGRAM_46, qls_core::config::KREA_2]
+        .iter()
+        .map(|f| {
+            let installed = cfg.profiles.iter().any(|p| p.model == *f);
+            let label = match *f { qls_core::config::IDEOGRAM_46 => "Ideogram 4.6", qls_core::config::KREA_2 => "Krea 2", _ => "Qwen-Image" };
+            json!({ "family": f, "label": label, "installed": installed, "skill": skills.iter().find(|k| k.family == *f) })
+        })
+        .collect();
+    Json(json!({ "families": families, "max_chars": qls_core::skills::MAX_CHARS }))
+}
+
+/// A skill file sent from the page (its name in `x-filename`), for one family.
+async fn skills_attach(State(s): St, AxPath(family): AxPath<String>, headers: HeaderMap, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    if ![qls_core::config::QWEN_IMAGE_21, qls_core::config::IDEOGRAM_46, qls_core::config::KREA_2].contains(&family.as_str()) {
+        return Err(AppError::invalid("Unknown model family.").into());
+    }
+    let name = headers.get("x-filename").and_then(|v| v.to_str().ok()).map(percent_decode).unwrap_or_else(|| "SKILL.md".into());
+    let cfg = s.engine.config();
+    let skill = tokio::task::spawn_blocking(move || qls_core::skills::attach(&cfg, &family, &name, &body)).await.map_err(AppError::internal)??;
+    s.engine.warm_skills(&s.engine.config());
+    Ok(Json(json!({ "skill": skill })))
+}
+
+async fn skills_remove(State(s): St, AxPath(family): AxPath<String>) -> ApiResult<Json<Value>> {
+    qls_core::skills::remove(&s.engine.config(), &family)?;
+    Ok(Json(json!({ "removed": family })))
 }
 
 async fn luts_list(State(s): St) -> Json<Value> {

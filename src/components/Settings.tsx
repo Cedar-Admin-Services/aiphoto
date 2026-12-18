@@ -1,4 +1,4 @@
-import { Activity, Copy, Cpu, FolderOpen, HardDrive, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, UserRound, Users as UsersIcon, X } from "lucide-react";
+import { Activity, BookOpen, Copy, Cpu, FolderOpen, HardDrive, Layers, MonitorSmartphone, RefreshCw, RotateCcw, Settings2, Trash2, UserRound, Users as UsersIcon, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, isAdmin, myModel } from "../lib/api";
@@ -11,6 +11,7 @@ import { formatBytes, macBenchProgress } from "../lib/logic";
 import { setThemeChoice, themeChoice, type ThemeChoice } from "../lib/theme";
 import { LANGUAGES, langChoice, setLangChoice, systemLang, t, type LangChoice } from "../lib/i18n";
 import { LoraSettings } from "./LoraSettings";
+import { SkillSettings } from "./SkillSettings";
 import { RemoteAccess } from "./RemoteAccess";
 import { UpscalerControls } from "./Upscalers";
 import { WHATS_NEW_VERSION } from "./WhatsNew";
@@ -21,8 +22,8 @@ import { autoCheckEnabled, checkForUpdate } from "../lib/updates";
 /** Where testers paste their Mac engine bench report. */
 const BENCH_DISCUSSION_URL = "https://github.com/GabrieleLozupone/kokon/discussions/43";
 
-type Tab = "general" | "models" | "lora" | "performance" | "devices" | "users" | "account" | "diagnostics";
-const TABS: Tab[] = ["general", "models", "lora", "performance", "devices", "users", "account", "diagnostics"];
+type Tab = "general" | "models" | "lora" | "skills" | "performance" | "devices" | "users" | "account" | "diagnostics";
+const TABS: Tab[] = ["general", "models", "lora", "skills", "performance", "devices", "users", "account", "diagnostics"];
 
 /** A folder or file on the computer running Kokon. A browser has no picker for that computer's
  * disk: an admin types the path, anyone else only sees it. */
@@ -364,6 +365,7 @@ export function Settings() {
         ["general", t("settings.tabGeneral"), <Settings2 size={16} key="g" />],
         ["models", t("settings.tabModels"), <HardDrive size={16} key="m" />],
         ["lora", t("settings.tabLora"), <Layers size={16} key="l" />],
+        ["skills", t("settings.tabSkills"), <BookOpen size={16} key="k" />],
         ["performance", t("settings.tabPerformance"), <Cpu size={16} key="p" />],
         // Only the computer running Kokon decides who else can use it.
         ...(inBrowser ? [] : ([["devices", t("settings.tabDevices"), <MonitorSmartphone size={16} key="o" />]] as NavItem[])),
@@ -784,6 +786,7 @@ export function Settings() {
           )}
 
           {tab === "lora" && <LoraSettings focus={loraFocus} />}
+          {tab === "skills" && <SkillSettings />}
           {tab === "diagnostics" && <Diagnostics />}
           {/* On a phone Save sits at the foot of the page (the tabs scroll sideways). */}
           {admin && (tab === "general" || tab === "models" || tab === "performance") && (

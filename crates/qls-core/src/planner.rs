@@ -1221,6 +1221,12 @@ pub fn plan(req: &GenerationRequest, inputs: &PlanInputs, rec: &RecommendedSetti
                         Some(AspectHint::Ratio(r, l)) => Some((r, l)),
                         _ => None,
                     })
+                    // Ideogram's layout from one reference (ideogram.rs): its boxes keep their
+                    // shapes on a canvas of the reference's shape.
+                    .or_else(|| match refs {
+                        [r] if mode == ResolvedMode::Compose && req.enhance && rec.prompt_style == crate::config::PromptStyle::Ideogram => Some((r.width as f64 / r.height.max(1) as f64, "reference".into())),
+                        _ => None,
+                    })
                     .unwrap_or((1.0, "1:1".into()));
                 let wanted = tier_area.unwrap_or(rec.area_balanced);
                 let area = cap(wanted, &mut notes);
@@ -2134,6 +2140,26 @@ mod tests {
         // Without images it is text-to-image.
         let p = plan(&r, &inputs(&[]), &rec()).unwrap();
         assert!(p.mode == ResolvedMode::Generate && p.references.is_empty());
+    }
+
+    #[test]
+    fn ideogram_layout_from_one_reference_keeps_its_shape() {
+        let mut r = req("the same scene at night");
+        r.mode = Mode::Compose;
+        r.enhance = true;
+        let ideo = RecommendedSettings { prompt_style: crate::config::PromptStyle::Ideogram, ..rec() };
+        let p = plan(&r, &inputs(&[(1600, 900)]), &ideo).unwrap();
+        let a = p.output.width as f64 / p.output.height as f64;
+        assert!((a - 16.0 / 9.0).abs() < 0.05, "{:?}", p.output);
+        // A chosen shape wins; other models, two references or no Prompt+ stay square by default.
+        r.aspect_ratio = Some("1:1".into());
+        assert_eq!(plan(&r, &inputs(&[(1600, 900)]), &ideo).unwrap().output.width, plan(&r, &inputs(&[(1600, 900)]), &ideo).unwrap().output.height);
+        r.aspect_ratio = None;
+        let square = |p: Plan| p.output.width == p.output.height;
+        assert!(square(plan(&r, &inputs(&[(1600, 900)]), &rec()).unwrap()));
+        assert!(square(plan(&r, &inputs(&[(1600, 900), (900, 1600)]), &ideo).unwrap()));
+        r.enhance = false;
+        assert!(square(plan(&r, &inputs(&[(1600, 900)]), &ideo).unwrap()));
     }
 
     #[test]

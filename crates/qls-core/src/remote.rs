@@ -324,7 +324,7 @@ impl Sessions {
 pub fn browser_allowed(method: &str, path: &str) -> bool {
     let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, seg.as_slice()) {
-        ("GET", ["status" | "setup" | "models" | "upscalers" | "config" | "diagnostics" | "logs" | "jobs" | "events" | "gallery" | "loras" | "luts" | "projects"]) => true,
+        ("GET", ["status" | "setup" | "models" | "upscalers" | "config" | "diagnostics" | "logs" | "jobs" | "events" | "gallery" | "loras" | "luts" | "projects" | "skills"]) => true,
         ("GET", ["setup", "hardware" | "install" | "legacy-upscalers"]) => true,
         ("GET", ["enhancer", "defaults"]) => true,
         ("GET", ["jobs", _] | ["jobs", _, "wait"]) => true,
@@ -357,6 +357,7 @@ pub fn browser_allowed(method: &str, path: &str) -> bool {
         ("PATCH", ["gallery", _] | ["loras", _]) => true,
         // LoRAs come as a file sent from the page or a Hugging Face link, never a server path.
         ("POST", ["loras", "upload"] | ["loras", "hf"] | ["loras", "hf", "cancel"]) | ("GET", ["loras", "hf"]) => true,
+        ("POST" | "DELETE", ["skills", _]) => true,
         ("DELETE", ["gallery", _] | ["loras", _] | ["luts", _] | ["setup", "legacy-upscalers"]) => true,
         _ => false,
     }
@@ -376,6 +377,7 @@ pub fn admin_only(method: &str, path: &str) -> bool {
         ("POST", ["upscalers", _, "download"]) => true,
         ("POST", ["backend", "stop" | "restart"]) => true,
         ("POST", ["loras", ..]) | ("PATCH" | "DELETE", ["loras", _]) => true,
+        ("POST" | "DELETE", ["skills", _]) => true,
         ("POST", ["luts", "import"]) | ("DELETE", ["luts", _]) => true,
         ("GET", ["logs" | "diagnostics"]) => true,
         (_, ["users", ..]) => true,
@@ -659,6 +661,8 @@ mod tests {
         // LoRAs: sent from the page or a Hugging Face link, never a server path; admins only.
         assert!(browser_allowed("POST", "/loras/upload") && browser_allowed("POST", "/loras/hf") && browser_allowed("GET", "/loras/hf") && browser_allowed("POST", "/loras/hf/cancel"));
         assert!(!browser_allowed("POST", "/loras"));
+        assert!(browser_allowed("GET", "/skills") && browser_allowed("POST", "/skills/krea-2") && browser_allowed("DELETE", "/skills/krea-2"));
+        assert!(admin_only("POST", "/skills/krea-2") && admin_only("DELETE", "/skills/krea-2") && !admin_only("GET", "/skills"));
         assert!(admin_only("POST", "/loras/upload") && admin_only("POST", "/loras/hf") && !admin_only("GET", "/loras/hf"));
     }
 

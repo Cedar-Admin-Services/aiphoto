@@ -1608,15 +1608,22 @@ impl Engine {
                         pipeline::EnhancerKind::Area { action, color, .. } => enhancer::area_request(*action, color, &request.prompt, v.image.clone(), seed),
                         pipeline::EnhancerKind::Expand { sides } => enhancer::expand_request(sides, &request.prompt, v.image.clone(), seed),
                     };
-                    enhanced = self.enhance_prompt(id, &client, &caps, &cfg, plan.mode, &request.prompt, &[], seed, Some(req), request.enhance_detail).await?;
+                    enhanced = self.enhance_prompt(id, &client, &caps, &cfg, plan.mode, &request.prompt, &[], seed, Some(req), request.enhance_detail, None).await?;
                     if let Some(text) = &enhanced {
                         sd_req.prompt = v.prompt(&plan, text);
                     }
                 } else {
                     // Marks: an edit of the marked region (its one reference).
                     let as_mode = if plan.marks { ResolvedMode::Edit } else { plan.mode };
-                    enhanced = self.enhance_prompt(id, &client, &caps, &cfg, as_mode, &request.prompt, &sd_req.ref_images, seed, None, request.enhance_detail).await?;
-                    if let Some(text) = &enhanced {
+                    // A new Ideogram image from one reference: its layout, as boxes (ideogram.rs).
+                    let layout = (as_mode == ResolvedMode::Compose && plan.prompt_style == crate::config::PromptStyle::Ideogram && sd_req.ref_images.len() == 1).then_some(plan.output);
+                    enhanced = self.enhance_prompt(id, &client, &caps, &cfg, as_mode, &request.prompt, &sd_req.ref_images, seed, None, request.enhance_detail, layout).await?;
+                    if let Some(text) = enhanced.as_deref().filter(|t| layout.is_some() && crate::ideogram::is_layout_caption(t)) {
+                        // The caption carries the reference's layout; Ideogram draws it anew.
+                        sd_req.prompt = text.to_string();
+                        sd_req.ref_images.clear();
+                        self.update(id, |j| j.view.notes.push("Layout taken from your image: Ideogram drew a new picture with the same arrangement.".into()));
+                    } else if let Some(text) = &enhanced {
                         sd_req.prompt = pipeline::enhanced_prompt(&request.prompt, text);
                         // The rewrite understood a transparency request the keywords missed: keep the alpha.
                         post.keep_alpha |= pipeline::rewrite_wants_transparency(text);
@@ -1871,7 +1878,18 @@ impl Engine {
     /// new prompt, or None when the job keeps the user's prompt: the engine cannot write text,
     /// or the enhancer failed (both noted on the job). Errors only for a cancel or a crash.
     #[allow(clippy::too_many_arguments)]
-    async fn enhance_prompt(&self, id: &str, client: &SdcppClient, caps: &Capabilities, cfg: &AppConfig, mode: ResolvedMode, prompt: &str, images: &[String], seed: i64, own: Option<TextGenRequest>, detail: bool) -> AppResult<Option<String>> {
+    /// Reads every family's skill into the prompt writer's cache, in the background, when the
+    /// writer is running (after a Prompt+ job, or a skill attached).
+    pub fn warm_skills(&self, cfg: &AppConfig) {
+        let prompts: Vec<String> = crate::skills::list(cfg).iter().map(|s| enhancer::with_skill(cfg, &s.family, "")).collect();
+        if prompts.is_empty() {
+            return;
+        }
+        let writer = self.writer.clone();
+        tokio::spawn(async move { writer.warm(prompts).await });
+    }
+
+    async fn enhance_prompt(&self, id: &str, client: &SdcppClient, caps: &Capabilities, cfg: &AppConfig, mode: ResolvedMode, prompt: &str, images: &[String], seed: i64, own: Option<TextGenRequest>, detail: bool, layout: Option<crate::geometry::Size>) -> AppResult<Option<String>> {
         // A retry after running out of memory keeps the first prompt.
         if let Some(done) = self.jobs.lock().unwrap().get(id).and_then(|j| j.enhanced.clone()) {
             return Ok(Some(done));
@@ -1886,11 +1904,33 @@ impl Engine {
             j.view.enhanced_prompt = Some(String::new());
         });
         let started = Instant::now();
+        // A new Ideogram image from one reference: the boxes of what is in it, first.
+        let layout_boxes = match (&own, layout, images) {
+            (None, Some(canvas), [img]) if mode == ResolvedMode::Compose => {
+                let r = client.text_gen(&crate::ideogram::detect_request(img.clone(), seed), Duration::from_secs(180), |_| {}, || self.is_cancelled(id)).await;
+                match r {
+                    Ok(done) => {
+                        let boxes = crate::ideogram::parse_boxes(&done.text, crate::ideogram::b64_size(img).unwrap_or(canvas), canvas);
+                        tracing::info!("prompt enhancer: {} layout boxes in {:.1} s", boxes.len(), started.elapsed().as_secs_f32());
+                        Some(boxes).filter(|b| !b.is_empty())
+                    }
+                    Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                    // Without boxes it is an ordinary composition.
+                    Err(e) => {
+                        tracing::warn!("prompt enhancer: finding the layout failed: {} {:?}", e.message, e.detail);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         // A new image from references: each reference is labelled alone first, then the scene is
         // written from the labels without the images (see `enhancer::COMPOSE_SYSTEM_PROMPT`).
         let req = if let Some(r) = own {
             // A painted area or an expansion: its request is made with its own view.
             r
+        } else if let Some(boxes) = &layout_boxes {
+            crate::ideogram::layout_request(&enhancer::system_prompt(cfg, ResolvedMode::Generate), boxes, prompt, seed)
         } else if mode == ResolvedMode::Compose {
             let mut labels = Vec::with_capacity(images.len());
             for img in images {
@@ -1924,9 +1964,10 @@ impl Engine {
         };
         let r = client.text_gen(&req, Duration::from_secs(300), on_delta, || self.is_cancelled(id)).await;
         let failure = match r {
-            Ok(done) => match enhancer::clean(&done.text) {
+            Ok(done) => match enhancer::clean(&done.text).map(|t| layout_boxes.as_deref().and_then(|b| crate::ideogram::fix_layout(&t, b)).unwrap_or(t)) {
                 Some(t) => {
                     tracing::info!("prompt enhancer: {} tokens in {:.1} s ({}, seed {})", done.usage.completion_tokens, started.elapsed().as_secs_f32(), done.finish_reason, done.seed);
+                    self.warm_skills(cfg);
                     let cut = done.finish_reason == "length";
                     self.update(id, |j| {
                         j.view.enhanced_prompt = Some(t.clone());
@@ -2626,7 +2667,7 @@ mod tests {
         let id = submit();
         let mut events = e.events.subscribe();
         let (port, body) = fake_server(200, "text/event-stream", sse_answer(&["Change the cat's", " fur to black."], "stop"), Duration::from_millis(150)).await;
-        let out = e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Edit, "rendi il gatto nero", &images, 42, None, false).await.unwrap();
+        let out = e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Edit, "rendi il gatto nero", &images, 42, None, false, None).await.unwrap();
         assert_eq!(out.as_deref(), Some("Change the cat's fur to black."));
         let mut partial = false;
         while let Ok(ev) = events.try_recv() {
@@ -2641,31 +2682,31 @@ mod tests {
         assert_eq!((sent["images"][0].as_str(), sent["sampling"]["seed"].as_i64()), (Some("PNG1"), Some(42)), "the references and the job's seed");
         assert_eq!(sent["system_prompt"], enhancer::EDIT_SYSTEM_PROMPT);
         // A retry (out of memory) keeps that prompt without asking the server again.
-        let again = e.enhance_prompt(&id, &SdcppClient::new(1), &caps, &cfg, ResolvedMode::Edit, "rendi il gatto nero", &images, 43, None, false).await.unwrap();
+        let again = e.enhance_prompt(&id, &SdcppClient::new(1), &caps, &cfg, ResolvedMode::Edit, "rendi il gatto nero", &images, 43, None, false, None).await.unwrap();
         assert_eq!(again, out);
 
         // A failure keeps the user's prompt, with a note.
         let id = submit();
         let chunks = vec!["event: delta\ndata: {\"text\":\"Chan\"}\n\n".into(), "event: error\ndata: {\"error\":\"out of memory\"}\n\n".into()];
         let (port, _) = fake_server(200, "text/event-stream", chunks, Duration::from_millis(1)).await;
-        assert_eq!(e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false).await.unwrap(), None);
+        assert_eq!(e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false, None).await.unwrap(), None);
         let v = e.job(&id).unwrap();
         assert_eq!(v.enhanced_prompt, None);
         assert!(v.notes.last().is_some_and(|n| n.contains("prompt enhancer failed") && n.contains("out of memory") && n.ends_with("used as written.")), "{:?}", v.notes);
         // An empty answer too.
         let id = submit();
         let (port, _) = fake_server(200, "text/event-stream", sse_answer(&["  "], "stop"), Duration::ZERO).await;
-        assert_eq!(e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false).await.unwrap(), None);
+        assert_eq!(e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false, None).await.unwrap(), None);
         assert!(e.job(&id).unwrap().notes.last().unwrap().contains("wrote nothing"));
         // A cut-off answer is used, with a note.
         let id = submit();
         let (port, _) = fake_server(200, "text/event-stream", sse_answer(&["A cat on a"], "length"), Duration::ZERO).await;
-        assert_eq!(e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false).await.unwrap().as_deref(), Some("A cat on a"));
+        assert_eq!(e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false, None).await.unwrap().as_deref(), Some("A cat on a"));
         assert!(e.job(&id).unwrap().notes.last().unwrap().contains("length limit"));
 
         // An engine without text generation (official builds): note, no request.
         let id = submit();
-        assert_eq!(e.enhance_prompt(&id, &SdcppClient::new(1), &Capabilities::default(), &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false).await.unwrap(), None);
+        assert_eq!(e.enhance_prompt(&id, &SdcppClient::new(1), &Capabilities::default(), &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false, None).await.unwrap(), None);
         assert!(e.job(&id).unwrap().notes.last().unwrap().contains("no prompt enhancer"));
         assert_eq!(e.job(&id).unwrap().status, JobStatus::Queued, "status untouched");
 
@@ -2677,7 +2718,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             e2.cancel(&id2).unwrap();
         });
-        let err = e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false).await.unwrap_err();
+        let err = e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Generate, "un gatto", &[], 1, None, false, None).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::Cancelled);
     }
 
@@ -2733,7 +2774,7 @@ mod tests {
         let id = e.submit(GenerationRequest { prompt: "lei sul divano con il gatto".into(), enhance: true, ..Default::default() }, None).unwrap().id;
         let (port, seen) = fake_text_server(vec!["person, female, long brown hair.\n", "cat, orange tabby", "A photograph of the woman from <image1> on a sofa."]).await;
         let images = vec!["PNG1".to_string(), "PNG2".to_string()];
-        let out = e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Compose, "lei sul divano con il gatto", &images, 9, None, false).await.unwrap();
+        let out = e.enhance_prompt(&id, &SdcppClient::new(port), &caps, &cfg, ResolvedMode::Compose, "lei sul divano con il gatto", &images, 9, None, false, None).await.unwrap();
         assert_eq!(out.as_deref(), Some("A photograph of the woman from <image1> on a sofa."));
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);

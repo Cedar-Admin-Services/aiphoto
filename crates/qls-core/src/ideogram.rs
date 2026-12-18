@@ -162,3 +162,185 @@ mod tests {
         assert_eq!(parse(&inpaint(InpaintAction::Add, "a bird", "cyan", 2, "top-left"))["instruction_caption"]["content_change_instructions"][0]["type"], "object_add");
     }
 }
+
+// ---- Layout from one reference ----------------------------------------------------------------
+//
+// "New image from a reference" on Ideogram with Prompt+: the writer finds the things in the
+// image and their boxes (thinking off), Kokon turns them into Ideogram's boxes on the output
+// canvas, and the writer writes the JSON caption with one element per box, the boxes kept as
+// found. Ideogram then draws a new image with that layout; the image itself is not sent to it.
+
+/// A thing found in the reference, its box on the output canvas as Ideogram wants it:
+/// `[y_min, x_min, y_max, x_max]`, 0–1000.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutBox {
+    pub label: String,
+    pub bbox: [u32; 4],
+}
+
+/// A text-to-image JSON caption (what [`fix_layout`] writes), not an instruction caption.
+pub fn is_layout_caption(prompt: &str) -> bool {
+    is_caption(prompt) && prompt.contains("\"compositional_deconstruction\"")
+}
+
+/// The pixel size of a base64 image.
+pub fn b64_size(b64: &str) -> Option<Size> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    Some(Size::new(w, h))
+}
+
+/// Most boxes kept: past this the caption is a list, not a picture.
+pub const MAX_BOXES: usize = 24;
+
+pub const DETECT_SYSTEM_PROMPT: &str = "You locate the things in an image. Answer with JSON only, no other text: a list like [{\"label\": \"...\", \"bbox_2d\": [x1, y1, x2, y2]}], one entry per distinct person, animal, object and block of text, coordinates relative to the image on a 0-1000 scale. Labels are short and concrete (\"woman in a red coat\", \"wooden table\", \"text: OPEN\"). Leave out the floor, walls and sky.";
+
+/// Added to the text-to-image instructions when the caption must keep the boxes.
+pub const LAYOUT_RULES: &str = "\n\nThe user's picture keeps the layout of an image you do not see, given as labelled boxes ([y_min, x_min, y_max, x_max], 0-1000 of the canvas). Write the JSON caption with exactly one element per box, in the same order, each with its \"bbox\" copied exactly; a box labelled \"text: ...\" is a \"text\" element with that text. Write each element's desc from its label and the user's request. Do not add boxes. Output only the JSON caption.";
+
+/// Step 1: the request that finds the boxes in `image` (base64, as the image model would get it).
+pub fn detect_request(image: String, seed: i64) -> crate::sdcpp::TextGenRequest {
+    crate::sdcpp::TextGenRequest {
+        prompt: "Find the people, animals, objects and text in this image.".into(),
+        system_prompt: DETECT_SYSTEM_PROMPT.into(),
+        images: vec![image],
+        max_tokens: 1536,
+        sampling: crate::sdcpp::TextSampling { seed, temperature: 0.1, ..crate::enhancer::SAMPLING },
+        stream: true,
+    }
+}
+
+/// The boxes in the writer's answer, moved from the reference (`image`, as sent) onto the output
+/// `canvas`: the reference is fitted inside it, centred, so a different shape does not stretch
+/// the things in it. Coordinates are 0–1000 of the image (Qwen-VL's grounding), or pixels of it
+/// when a value is past 1000.
+pub fn parse_boxes(answer: &str, image: Size, canvas: Size) -> Vec<LayoutBox> {
+    let t = answer.trim();
+    let (Some(a), Some(b)) = (t.find('['), t.rfind(']')) else { return Vec::new() };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(&t[a..=b]) else { return Vec::new() };
+    let (iw, ih) = (image.width.max(1) as f64, image.height.max(1) as f64);
+    let (ia, ca) = (iw / ih, canvas.width.max(1) as f64 / canvas.height.max(1) as f64);
+    // The share of the canvas the reference fills on each axis.
+    let (fx, fy) = ((ia / ca).min(1.0), (ca / ia).min(1.0));
+    let mut out: Vec<LayoutBox> = Vec::new();
+    for it in items {
+        let label = it["label"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some(v) = it["bbox_2d"].as_array().or_else(|| it["bbox"].as_array()) else { continue };
+        let n: Vec<f64> = v.iter().filter_map(|x| x.as_f64()).collect();
+        if label.is_empty() || n.len() != 4 || n.iter().any(|x| !x.is_finite()) {
+            continue;
+        }
+        let pixels = n.iter().any(|&x| x > 1000.0);
+        let (x1, y1, x2, y2) = if pixels { (n[0] / iw * 1000.0, n[1] / ih * 1000.0, n[2] / iw * 1000.0, n[3] / ih * 1000.0) } else { (n[0], n[1], n[2], n[3]) };
+        let cx = |x: f64| ((1000.0 - 1000.0 * fx) / 2.0 + x.clamp(0.0, 1000.0) * fx).round() as u32;
+        let cy = |y: f64| ((1000.0 - 1000.0 * fy) / 2.0 + y.clamp(0.0, 1000.0) * fy).round() as u32;
+        let bbox = [cy(y1.min(y2)), cx(x1.min(x2)), cy(y1.max(y2)), cx(x1.max(x2))];
+        if bbox[2] < bbox[0] + 4 || bbox[3] < bbox[1] + 4 || out.iter().any(|o| o.bbox == bbox) {
+            continue;
+        }
+        out.push(LayoutBox { label: label.chars().take(120).collect(), bbox });
+        if out.len() == MAX_BOXES {
+            break;
+        }
+    }
+    out
+}
+
+/// Step 2: the caption request, `instructions` being the family's text-to-image system prompt
+/// (with its skill first).
+pub fn layout_request(instructions: &str, boxes: &[LayoutBox], prompt: &str, seed: i64) -> crate::sdcpp::TextGenRequest {
+    let list: Vec<String> = boxes.iter().enumerate().map(|(i, b)| format!("{}. {}: [{}, {}, {}, {}]", i + 1, b.label, b.bbox[0], b.bbox[1], b.bbox[2], b.bbox[3])).collect();
+    crate::sdcpp::TextGenRequest {
+        prompt: format!("Request: {}\n\nBoxes:\n{}", prompt.trim(), list.join("\n")),
+        system_prompt: format!("{instructions}{LAYOUT_RULES}"),
+        images: Vec::new(),
+        max_tokens: 3072,
+        sampling: crate::sdcpp::TextSampling { seed, ..crate::enhancer::SAMPLING },
+        stream: true,
+    }
+}
+
+/// The writer's caption with the boxes as found (element `i` gets box `i`) and every key in the
+/// order Ideogram's verifier requires, unknown keys dropped. None when it is not a JSON caption.
+pub fn fix_layout(caption: &str, boxes: &[LayoutBox]) -> Option<String> {
+    let t = caption.trim();
+    let (a, b) = (t.find('{')?, t.rfind('}')?);
+    let v: serde_json::Value = serde_json::from_str(&t[a..=b]).ok()?;
+    let cd = v.get("compositional_deconstruction")?;
+    let elements = cd.get("elements")?.as_array()?;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(h) = v.get("high_level_description").and_then(|x| x.as_str()) {
+        parts.push(format!("\"high_level_description\":{}", json(h)));
+    }
+    if let Some(s) = v.get("style_description").filter(|s| s.is_object()) {
+        let keys: &[&str] = if s.get("photo").is_some() { &["aesthetics", "lighting", "photo", "medium", "color_palette"] } else { &["aesthetics", "lighting", "medium", "art_style", "color_palette"] };
+        let fields: Vec<String> = keys.iter().filter_map(|k| s.get(*k).map(|x| format!("{}:{}", json(k), x))).collect();
+        if !fields.is_empty() {
+            parts.push(format!("\"style_description\":{{{}}}", fields.join(",")));
+        }
+    }
+    let mut els: Vec<String> = Vec::new();
+    for (i, e) in elements.iter().enumerate() {
+        let text = e.get("type").and_then(|x| x.as_str()) == Some("text") && e.get("text").is_some_and(|x| x.is_string());
+        let mut f = vec![format!("\"type\":{}", json(if text { "text" } else { "obj" }))];
+        match boxes.get(i) {
+            Some(bx) => f.push(format!("\"bbox\":[{},{},{},{}]", bx.bbox[0], bx.bbox[1], bx.bbox[2], bx.bbox[3])),
+            None => {
+                if let Some(bb) = e.get("bbox").filter(|bb| bb.as_array().is_some_and(|a| a.len() == 4 && a.iter().all(|n| n.as_u64().is_some_and(|n| n <= 1000)))) {
+                    f.push(format!("\"bbox\":{bb}"));
+                }
+            }
+        }
+        if text {
+            f.push(format!("\"text\":{}", e["text"]));
+        }
+        f.push(format!("\"desc\":{}", json(e.get("desc").and_then(|x| x.as_str()).unwrap_or(""))));
+        if let Some(p) = e.get("color_palette").filter(|p| p.is_array()) {
+            f.push(format!("\"color_palette\":{p}"));
+        }
+        els.push(format!("{{{}}}", f.join(",")));
+    }
+    // Boxes the writer left out still get an element, so the layout holds.
+    for bx in boxes.iter().skip(elements.len()) {
+        els.push(format!("{{\"type\":\"obj\",\"bbox\":[{},{},{},{}],\"desc\":{}}}", bx.bbox[0], bx.bbox[1], bx.bbox[2], bx.bbox[3], json(&bx.label)));
+    }
+    let bg = cd.get("background").and_then(|x| x.as_str()).unwrap_or("");
+    parts.push(format!("\"compositional_deconstruction\":{{\"background\":{},\"elements\":[{}]}}", json(bg), els.join(",")));
+    Some(format!("{{{}}}", parts.join(",")))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn boxes_move_from_the_reference_onto_the_canvas() {
+        let answer = "```json\n[{\"label\": \"red  car\", \"bbox_2d\": [100, 200, 500, 800]}, {\"label\": \"\", \"bbox_2d\": [1,2,3,4]}, {\"label\": \"dog\", \"bbox_2d\": [600, 600, 900, 900]}, {\"label\": \"dog\", \"bbox_2d\": [600, 600, 900, 900]}]\n```";
+        // Same shape: Qwen's [x1, y1, x2, y2] becomes Ideogram's [y1, x1, y2, x2].
+        let same = parse_boxes(answer, Size::new(800, 600), Size::new(1600, 1200));
+        assert_eq!(same, vec![LayoutBox { label: "red car".into(), bbox: [200, 100, 800, 500] }, LayoutBox { label: "dog".into(), bbox: [600, 600, 900, 900] }]);
+        // A square reference on a 2:1 canvas fills its middle half: x squeezed, not stretched.
+        let wide = parse_boxes("[{\"label\":\"a\",\"bbox_2d\":[0,0,1000,1000]}]", Size::new(500, 500), Size::new(2000, 1000));
+        assert_eq!(wide[0].bbox, [0, 250, 1000, 750]);
+        // Pixel coordinates (a value past 1000) are read as pixels of the image as sent.
+        let px = parse_boxes("[{\"label\":\"a\",\"bbox_2d\":[0,0,1200,600]}]", Size::new(2400, 1200), Size::new(2400, 1200));
+        assert_eq!(px[0].bbox, [0, 0, 500, 500]);
+        assert!(parse_boxes("no boxes here", Size::new(1, 1), Size::new(1, 1)).is_empty());
+    }
+
+    #[test]
+    fn the_caption_keeps_the_boxes_and_ideograms_key_order() {
+        let boxes = vec![LayoutBox { label: "cat".into(), bbox: [100, 100, 600, 500] }, LayoutBox { label: "text: OPEN".into(), bbox: [700, 100, 800, 900] }, LayoutBox { label: "lamp".into(), bbox: [0, 800, 300, 950] }];
+        let written = r##"Here: {"compositional_deconstruction": {"elements": [{"desc": "Tabby cat", "bbox": [1,2,3,4], "type": "obj", "mood": "x"}, {"text": "OPEN", "desc": "Bold sign", "type": "text", "color_palette": ["#FF0000"]}], "background": "A café"}, "style_description": {"medium": "photograph", "photo": "35mm", "lighting": "soft", "aesthetics": "calm"}, "high_level_description": "A cat by a café sign"}"##;
+        let fixed = fix_layout(written, &boxes).unwrap();
+        assert_eq!(
+            fixed,
+            r##"{"high_level_description":"A cat by a café sign","style_description":{"aesthetics":"calm","lighting":"soft","photo":"35mm","medium":"photograph"},"compositional_deconstruction":{"background":"A café","elements":[{"type":"obj","bbox":[100,100,600,500],"desc":"Tabby cat"},{"type":"text","bbox":[700,100,800,900],"text":"OPEN","desc":"Bold sign","color_palette":["#FF0000"]},{"type":"obj","bbox":[0,800,300,950],"desc":"lamp"}]}}"##
+        );
+        assert!(fix_layout("A plain sentence.", &boxes).is_none());
+        let req = layout_request("T2I rules.", &boxes, "make it night", 7);
+        assert!(req.system_prompt.starts_with("T2I rules.") && req.system_prompt.ends_with(LAYOUT_RULES));
+        assert!(req.prompt.contains("1. cat: [100, 100, 600, 500]") && req.images.is_empty());
+    }
+}

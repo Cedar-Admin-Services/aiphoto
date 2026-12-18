@@ -34,6 +34,7 @@ pub mod provenance;
 pub mod remote;
 pub mod scene;
 pub mod sdcpp;
+pub mod skills;
 pub mod speed;
 pub mod store;
 pub mod users;

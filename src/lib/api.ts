@@ -10,8 +10,7 @@ import type {
   HfStatus,
   GpuBackend,
   AppConfig, AppErrorBody, EnhancerDefaults, GenerationRecord, GenerationRequest, HardwareReport, InputRecord, InstallStatus, JobView, LoraHfStatus, LoraItem, LutEntry, MacBenchState, ModelFileInfo, ModelScan, ModelSlot, ModelsStatus, Plan,
-  ServiceEvent, SetupReport, StatusResponse, UpscalerItem,
-} from "./types";
+  ServiceEvent, SetupReport, StatusResponse, UpscalerItem, Skill, SkillFamily } from "./types";
 
 export class ApiError extends Error {
   constructor(public body: AppErrorBody, public status: number) {
@@ -281,6 +280,11 @@ export const api = {
     call<LoraItem>(`/loras/${encodeURIComponent(id)}`, { method: "PATCH", body: json(patch) }),
   /** Removes the LoRA and Kokon's copy (the user's file stays). */
   removeLora: (id: string) => call<{ removed: string }>(`/loras/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  skills: () => call<{ families: SkillFamily[]; max_chars: number }>("/skills"),
+  /** Attaches a skill (Markdown or a .skill / .zip package) for a model family, replacing its old one. */
+  attachSkill: (family: string, file: File) =>
+    call<{ skill: Skill }>(`/skills/${encodeURIComponent(family)}`, { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream", "x-filename": encodeURIComponent(file.name) } }),
+  removeSkill: (family: string) => call<{ removed: string }>(`/skills/${encodeURIComponent(family)}`, { method: "DELETE" }),
   luts: () => call<{ items: LutEntry[] }>("/luts"),
   /** Adds a .cube file to the list (copied into Kokon's data folder). */
   importLut: (path: string) => call<LutEntry>("/luts/import", { method: "POST", body: json({ path }) }),

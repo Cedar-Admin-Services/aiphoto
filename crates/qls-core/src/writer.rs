@@ -1,10 +1,13 @@
 //! Prompt+ with an engine that cannot write text (upstream stable-diffusion.cpp has no text
 //! endpoint, only Kokon's engine has `POST /sdcpp/v1/text_gen`). Kokon then starts llama.cpp's
-//! `llama-server` on 127.0.0.1 when Prompt+ first needs it, with a Qwen3-VL model already on disk
-//! (the text encoders of Qwen-Image 2.1 and of the Krea 2 add-ons, with their vision files so it
-//! sees the images of an edit), and sends it the same requests ([`TextGenRequest`]) through its
-//! OpenAI-style chat endpoint. It stops after a few idle minutes, and right after each use when it
-//! runs on the GPU, so the image model gets its memory back.
+//! `llama-server` on 127.0.0.1 when Prompt+ first needs it, with Qwen4-35B-A3B (a mixture of
+//! experts: 35B weights, about 3B used per token, so the CPU runs it well), and sends it the same
+//! requests ([`TextGenRequest`]) through its OpenAI-style chat endpoint, with thinking off.
+//!
+//! Its weights stay in RAM and it stays loaded between jobs ([`IDLE_STOP`]), so the skills
+//! (`skills.rs`, at the start of every system prompt) stay read in llama.cpp's RAM prompt cache
+//! (`--cache-ram`): a job only reads its own words. The GPU keeps its memory for the image
+//! model; see [`args`] for what the writer may still put there.
 //!
 //! llama.cpp lives in `<sdcpp_dir>/llama/` with its own ggml libraries; the CUDA runtime is the
 //! engine's, in `<sdcpp_dir>` (looked up after its own folder).
@@ -30,11 +33,13 @@ pub struct WriterModel {
     pub vision: &'static str,
 }
 
-/// Best first: the 8B writes better prompts, the 4B about twice as fast.
-pub const MODELS: &[WriterModel] = &[
-    WriterModel { id: "qwen3-vl-8b", label: "Qwen3-VL 8B", model: "models/qwen21/Qwen3VL-8B-Instruct-Q4_K_M.gguf", vision: "models/qwen21/mmproj-Qwen3VL-8B-Instruct-F16.gguf" },
-    WriterModel { id: "qwen3-vl-4b", label: "Qwen3-VL 4B", model: "models/krea2/Qwen3VL-4B-Instruct-Q4_K_M.gguf", vision: "models/krea2/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf" },
-];
+/// Converted from Qwen/Qwen4-35B-A3B (revision c93e56b8) with llama.cpp's convert_hf_to_gguf.py.
+pub const MODELS: &[WriterModel] = &[WriterModel {
+    id: "qwen4-35b-a3b",
+    label: "Qwen4 35B-A3B",
+    model: "models/qwen4/Qwen4-35B-A3B-Q4_K_M.gguf",
+    vision: "models/qwen4/mmproj-Qwen4-35B-A3B-F16.gguf",
+}];
 
 /// Where Kokon keeps llama.cpp.
 pub fn dir(sdcpp_dir: &Path) -> PathBuf {
@@ -83,20 +88,23 @@ pub fn launch(cfg: &AppConfig) -> Option<Launch> {
 /// `prompt_writer` value that turns it off.
 pub const OFF: &str = "off";
 
-/// Stopped after this long unused (on the CPU; on the GPU right after each use, as it loads in
-/// about 1.3 s once the file is in the disk cache).
-const IDLE_STOP: Duration = Duration::from_secs(300);
-/// Loading the model (from disk the first time: about 5 GB for the 8B).
-const START_TIMEOUT: Duration = Duration::from_secs(180);
-/// Context: a long system prompt (20 000 characters, about 5 000 tokens), an image and the answer.
-/// Fixed, so llama.cpp's fitting gives the GPU's free memory to the model's layers.
-const CONTEXT: u32 = 8192;
+/// Stopped after this long unused: it holds about 20 GB of RAM.
+pub const IDLE_STOP: Duration = Duration::from_secs(30 * 60);
+/// Loading the model (from disk the first time).
+const START_TIMEOUT: Duration = Duration::from_secs(300);
+/// Context: the longest skill (`skills::MAX_CHARS`, about 20 000 tokens), instructions, an image
+/// and the answer.
+pub const CONTEXT: u32 = 32768;
+/// RAM for llama.cpp's prompt cache (MiB): the skills of every family, read once.
+const CACHE_RAM_MIB: u32 = 4096;
 
 struct Running {
     child: tokio::process::Child,
     port: u16,
     launch: Launch,
     last_used: Instant,
+    /// System prompts already read into the prompt cache by [`Writer::warm`].
+    warmed: std::collections::HashSet<String>,
 }
 
 /// The llama.cpp server Kokon runs for Prompt+ (at most one).
@@ -182,8 +190,8 @@ impl Writer {
         if let Some(r) = guard.as_mut() {
             r.last_used = Instant::now();
         }
-        // On the GPU it gives the image model its memory back now; a cancel may leave it writing.
-        if launch.gpu || stopped {
+        // A cancel may leave it writing.
+        if stopped {
             stop(&mut guard).await;
         } else {
             self.stop_when_idle();
@@ -211,6 +219,9 @@ impl Writer {
         if let Ok(joined) = std::env::join_paths(paths) {
             cmd.env(var, joined);
         }
+        if !launch.gpu {
+            cmd.env("CUDA_VISIBLE_DEVICES", "");
+        }
         let mut child = cmd.spawn().map_err(|e| failed(format!("{}: {e}", launch.binary.display())))?;
         let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().map_err(AppError::internal)?;
         let started = Instant::now();
@@ -232,7 +243,7 @@ impl Writer {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         tracing::info!("prompt writer ready in {:.1} s ({}, {})", started.elapsed().as_secs_f32(), launch.model.display(), if launch.gpu { "GPU" } else { "CPU" });
-        *slot = Some(Running { child, port, launch: launch.clone(), last_used: Instant::now() });
+        *slot = Some(Running { child, port, launch: launch.clone(), last_used: Instant::now(), warmed: Default::default() });
         Ok(port)
     }
 
@@ -249,6 +260,34 @@ impl Writer {
         });
     }
 
+    /// Reads each of `system_prompts` (the skills) into the prompt cache of a running writer, so
+    /// the first job of each family does not wait for it. Does nothing when it is not running.
+    pub async fn warm(&self, system_prompts: Vec<String>) {
+        let mut guard = self.running.lock().await;
+        let Some(r) = guard.as_mut() else { return };
+        let Ok(http) = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(300)).build() else { return };
+        for sp in system_prompts {
+            if sp.trim().is_empty() || r.warmed.contains(&sp) {
+                continue;
+            }
+            let body = serde_json::json!({
+                "messages": [{ "role": "system", "content": sp }, { "role": "user", "content": "." }],
+                "max_tokens": 1,
+                "chat_template_kwargs": { "enable_thinking": false },
+            });
+            let started = Instant::now();
+            match http.post(format!("http://127.0.0.1:{}/v1/chat/completions", r.port)).json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    tracing::info!("prompt writer: a skill read into its cache in {:.1} s", started.elapsed().as_secs_f32());
+                    r.warmed.insert(sp);
+                }
+                Ok(resp) => tracing::warn!("prompt writer: reading a skill failed: HTTP {}", resp.status()),
+                Err(e) => tracing::warn!("prompt writer: reading a skill failed: {e}"),
+            }
+        }
+        r.last_used = Instant::now();
+    }
+
     /// Stops it now (settings changed, the service quits).
     pub async fn stop(&self) {
         stop(&mut *self.running.lock().await).await;
@@ -262,12 +301,12 @@ async fn stop(slot: &mut Option<Running>) {
     }
 }
 
-/// llama-server's arguments. On the GPU, llama.cpp's own fitting (`--fit on`, its default with no
-/// `-ngl`) puts as many layers there as the free memory takes with a 1 GiB margin, the rest on
-/// the CPU: the image model keeps its weights loaded. Measured on an RTX 5080 (16 GB) with
-/// nothing else loaded, a 160-word Prompt+ answer: Qwen3-VL 8B 1.1 s (8.2 GB), 4B 0.7 s
-/// (5.3 GB); all on the CPU (Ryzen 5 9600X) 16.2 s and 6.4 s. On the CPU the vision encoder
-/// stays there too.
+/// llama-server's arguments. The weights stay in RAM (`-ngl 0`): the image model keeps the GPU.
+/// With `gpu` the vision encoder and the reading of long prompts (a skill, an image) still use
+/// it, about 1.1 GB, as llama.cpp does by default; without, the GPU is hidden from it. Measured
+/// with Qwen3-VL 4B standing in (RTX 5080, Ryzen 5 9600X, 2026-12-18), a 5 900-token skill:
+/// read in 2.4 s with the GPU, 26.8 s without; an image (1 050 tokens) 1.4 s / 13.7 s; writing
+/// about 12 tokens a second either way; once cached, a skill takes 0.3 s.
 fn args(l: &Launch, port: u16) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "--host".into(),
@@ -282,12 +321,16 @@ fn args(l: &Launch, port: u16) -> Vec<String> {
         CONTEXT.to_string(),
         "-np".into(),
         "1".into(),
+        "-ngl".into(),
+        "0".into(),
+        "--cache-ram".into(),
+        CACHE_RAM_MIB.to_string(),
+        "--reasoning".into(),
+        "off".into(),
         "--no-webui".into(),
     ];
-    if l.gpu {
-        a.extend(["--fit", "on", "-fa", "on"].map(String::from));
-    } else {
-        a.extend(["-ngl", "0", "--no-mmproj-offload"].map(String::from));
+    if !l.gpu {
+        a.push("--no-mmproj-offload".into());
     }
     a
 }
@@ -312,6 +355,7 @@ fn chat_body(req: &TextGenRequest) -> serde_json::Value {
         "presence_penalty": s.presence_penalty,
         "stream": true,
         "stream_options": { "include_usage": true },
+        "chat_template_kwargs": { "enable_thinking": false },
     });
     if s.seed >= 0 {
         body["seed"] = json!(s.seed % (1 << 31));
@@ -374,16 +418,17 @@ mod tests {
         if cfg!(windows) {
             touch("llama/llama-server.exe");
         }
-        assert!(launch(&cfg).unwrap().model.ends_with(MODELS[0].model), "the best one by default");
-        cfg.prompt_writer = "qwen3-vl-4b".into();
         let l = launch(&cfg).unwrap();
-        assert!(l.vision.ends_with(MODELS[1].vision));
+        assert!(l.model.ends_with(MODELS[0].model) && l.vision.ends_with(MODELS[0].vision));
+        cfg.prompt_writer = "qwen3-vl-8b".into();
+        assert_eq!(launch(&cfg).unwrap(), l, "a model no longer offered falls back to Qwen4");
         assert_eq!(l.lib_dirs[0], dir(d.path()), "its own ggml before the engine's");
         cfg.prompt_writer = OFF.into();
         assert!(launch(&cfg).is_none());
         let a = args(&Launch { gpu: false, ..l.clone() }, 4242);
         assert!(a.windows(2).any(|w| w == ["-ngl", "0"]) && a.contains(&"--no-mmproj-offload".to_string()));
         let a = args(&Launch { gpu: true, ..l }, 4242);
-        assert!(a.windows(2).any(|w| w == ["--fit", "on"]) && !a.contains(&"-ngl".to_string()), "llama.cpp fits the layers to the free memory");
+        assert!(a.windows(2).any(|w| w == ["-ngl", "0"]), "weights in RAM even with the GPU");
+        assert!(!a.contains(&"--no-mmproj-offload".to_string()) && a.windows(2).any(|w| w == ["--reasoning", "off"]));
     }
 }

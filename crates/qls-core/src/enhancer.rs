@@ -226,8 +226,21 @@ pub fn system_prompt(cfg: &AppConfig, mode: ResolvedMode) -> String {
         ResolvedMode::Compose => (mine.map(|p| &p.compose), &cfg.enhancer_compose_prompt),
         _ => (mine.map(|p| &p.edit), &cfg.enhancer_edit_prompt),
     };
-    [own.map_or("", |s| s.trim()), old.trim()].into_iter().find(|s| !s.is_empty()).map_or_else(|| builtin(&profile.model, mode).to_string(), str::to_string)
+    let task = [own.map_or("", |s| s.trim()), old.trim()].into_iter().find(|s| !s.is_empty()).map_or_else(|| builtin(&profile.model, mode).to_string(), str::to_string);
+    with_skill(cfg, &profile.model, &task)
 }
+
+/// `task` after the skill attached for `family` in Settings (see `skills.rs`): the skill first,
+/// the same for every job of the family, so the writer keeps it read in its cache.
+pub fn with_skill(cfg: &AppConfig, family: &str, task: &str) -> String {
+    match crate::skills::text(cfg, family) {
+        Some(skill) => format!("{}\n\n{SKILL_SEPARATOR}{task}", skill.trim()),
+        None => task.to_string(),
+    }
+}
+
+/// Between a skill and the job's own instructions.
+pub const SKILL_SEPARATOR: &str = "---\n\nThe guide above is your reference for this model. Your task now:\n\n";
 
 /// The `text_gen` request for a job: its seed (so the same seed writes the same prompt, and
 /// Regenerate writes a new one) and, for edits and compositions, the references as the image
@@ -412,5 +425,27 @@ mod tests {
         assert_eq!(clean("Prompt:"), None);
         assert_eq!(clean("Ünïcode first").as_deref(), Some("Ünïcode first"), "no slicing inside a character");
         assert_eq!(clean("```json\n{\"high_level_description\": \"A fox.\"}\n```").as_deref(), Some("{\"high_level_description\": \"A fox.\"}"));
+    }
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+
+    #[test]
+    fn the_familys_skill_comes_before_the_instructions() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig { sdcpp_dir: d.path().to_path_buf(), ..AppConfig::default() };
+        let plain = system_prompt(&cfg, ResolvedMode::Edit);
+        crate::skills::attach(&cfg, &cfg.profile().model.clone(), "SKILL.md", b"# Guide\nUse short sentences.").unwrap();
+        let t2i = system_prompt(&cfg, ResolvedMode::Generate);
+        let edit = system_prompt(&cfg, ResolvedMode::Edit);
+        assert!(edit.starts_with("# Guide\nUse short sentences.\n\n---") && edit.ends_with(&plain));
+        // The same start for every mode: llama.cpp reads it once.
+        let shared = t2i.chars().zip(edit.chars()).take_while(|(a, b)| a == b).count();
+        assert!(shared >= "# Guide\nUse short sentences.\n\n".len() + SKILL_SEPARATOR.len());
+        // Another family does not get it.
+        cfg.profiles[0].model = crate::config::KREA_2.into();
+        assert!(!system_prompt(&cfg, ResolvedMode::Edit).contains("# Guide"));
     }
 }

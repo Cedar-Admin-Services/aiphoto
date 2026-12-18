@@ -555,3 +555,18 @@ export type ServiceEvent =
   | { type: "gallery"; id: string; change: "added" | "updated" | "deleted" }
   | { type: "projects"; id: string; rev: number; deleted: boolean }
   | { type: "mac_bench"; bench: MacBenchState };
+
+/** A Prompt+ skill attached for a model family (Settings → Skills). */
+export interface Skill {
+  family: string;
+  name: string;
+  chars: number;
+  added: string;
+}
+
+export interface SkillFamily {
+  family: string;
+  label: string;
+  installed: boolean;
+  skill: Skill | null;
+}
