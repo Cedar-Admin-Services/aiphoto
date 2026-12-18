@@ -111,6 +111,10 @@ describe("api in a browser", () => {
     expect(sent().model).toBe("hf-mine");
     await api.plan({ prompt: "a cat", mode: "auto", images: [] } as never);
     expect(sent().model).toBe("hf-mine");
+    // The LoRAs offered follow it too, before a model is chosen in this session.
+    const { currentModel } = await import("./store");
+    const st = { model: "", status: { profile: { id: "hf-shared" } } } as never;
+    expect(currentModel(st)).toBe("hf-mine");
     // Another account in this browser has its own choice.
     setMe({ id: "u_bo", name: "bo", role: "user" });
     expect(myModel()).toBe("");

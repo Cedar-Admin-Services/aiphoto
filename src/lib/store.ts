@@ -9,7 +9,7 @@ import { t } from "./i18n";
 import { inBrowser, isNarrow } from "./platform";
 import { useSyncExternalStore } from "react";
 import { markFresh } from "../components/Cocoon";
-import { api, ApiError, currentUser, isAdmin, setMyModel, setPrivateInputs, subscribe, urls } from "./api";
+import { api, ApiError, currentUser, isAdmin, myModel, setMyModel, setPrivateInputs, subscribe, urls } from "./api";
 import { activeLoras, modelLoras, buildRequest, composing, emptyComposer, goneVersions, imageName, isGenericName, macEngineDefaultDue, needsPrompt, newKey, pageOutdated, persistentAdvanced, refFromGen, refFromInput, resultsArrived, reviewRequest, sendable, stageFitsPreview, starPromptDue, timelineLinks, typedWords, undoTarget, versionLabels, wantsPromptReview, type CompareMode, type Composer, type Ref } from "./logic";
 import { keepLabsIn, labsChanged, labSources, loadLab, type LabStore } from "./layerDoc";
 import type { AppErrorBody, GenerationRecord, GenerationRequest, InputRecord, JobView, LoraItem, MacBenchState, ServerState, StatusResponse } from "./types";
@@ -512,7 +512,10 @@ let state: State = {
 const listeners = new Set<() => void>();
 
 /** The model new images are made with: this account's choice, else the shared default. */
-export const currentModel = (s: State) => s.model || s.status?.profile.id || "";
+/** The model jobs use: the one chosen here, else the one this browser kept for the account
+ * (what the model menu shows and `api` sends, before anything is chosen in this session),
+ * else the shared default. */
+export const currentModel = (s: State) => s.model || myModel() || s.status?.profile.id || "";
 
 /** Chooses this account's model (a profile id; "" = the shared default), from the composer or Settings. */
 export function chooseModel(id: string) {
