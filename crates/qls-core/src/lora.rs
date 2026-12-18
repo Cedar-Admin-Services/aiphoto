@@ -6,7 +6,11 @@
 //!   `proj`. The engine maps split LoRAs onto both model layouts, but drops fused ones on the
 //!   split GGUF models (32 of 192 modules of every 2.1 LoRA tested on 2026-10-19);
 //! - an alpha kept only in PEFT's `lora_adapter_metadata` JSON goes into the top-level `alpha`
-//!   metadata the engine reads, so the LoRA runs at the strength it was trained for.
+//!   metadata the engine reads, so the LoRA runs at the strength it was trained for;
+//! - PEFT's `base_model.model.` prefix becomes `diffusion_model.`: the engine maps
+//!   `diffusion_model.`, `transformer.` and `unet.` (name_conversion.cpp) but not PEFT's, and
+//!   refused such a LoRA with "LoRA has no diffusion or text-encoder targets" (Krea 2 Realism LoRA,
+//!   2026-12-18).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -64,6 +68,18 @@ const SUFFIXES: &[(&str, Role)] = &[
 /// `(module, role, suffix)` of a LoRA tensor name; None for names that are no LoRA part.
 fn split_key(name: &str) -> Option<(&str, Role, &'static str)> {
     SUFFIXES.iter().find(|(s, _)| name.ends_with(s)).map(|(s, r)| (&name[..name.len() - s.len()], *r, *s))
+}
+
+/// PEFT's wrapper prefix, which the engine does not map.
+const PEFT: &str = "base_model.model.";
+
+/// A tensor's name in Kokon's copy: PEFT's prefix as `diffusion_model.` (text-encoder parts keep
+/// theirs: Kokon does not use them).
+fn copy_name(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_prefix(PEFT) {
+        Some(rest) if !is_text_encoder(rest) => format!("diffusion_model.{rest}").into(),
+        _ => name.into(),
+    }
 }
 
 fn is_text_encoder(module: &str) -> bool {
@@ -280,7 +296,8 @@ pub fn prepare(src: &Path, dest: &Path) -> AppResult<()> {
     let alpha = peft_only_alpha(&st);
     let fused = |n: &str| split_key(n).is_some_and(|(m, _, _)| !is_text_encoder(m) && !module_name(m).1 && m.ends_with(FUSED));
     let tmp = dest.with_extension("safetensors.part");
-    let result = if alpha.is_none() && !st.tensors.iter().any(|t| fused(&t.name)) {
+    let renamed = st.tensors.iter().any(|t| copy_name(&t.name) != t.name.as_str());
+    let result = if alpha.is_none() && !renamed && !st.tensors.iter().any(|t| fused(&t.name)) {
         std::fs::copy(src, &tmp).map(|_| ()).map_err(|e| AppError::io("copy the LoRA to", &tmp, e))
     } else {
         rewrite(src, &st, &tmp, alpha, &fused)
@@ -304,12 +321,12 @@ fn rewrite(src: &Path, st: &StFile, tmp: &Path, alpha: Option<f32>, fused: &dyn 
         let len = t.end - t.start;
         let src_at = st.data_start + t.start;
         if !fused(&t.name) {
-            pieces.push(Piece { name: t.name.clone(), dtype: t.dtype.clone(), shape: t.shape.clone(), src: src_at, len });
+            pieces.push(Piece { name: copy_name(&t.name).into_owned(), dtype: t.dtype.clone(), shape: t.shape.clone(), src: src_at, len });
             continue;
         }
         let (module, role, suffix) = split_key(&t.name).unwrap();
         let base = module.trim_end_matches(FUSED);
-        let (gate, proj) = (format!("{base}.img_mlp.gate_layer{suffix}"), format!("{base}.img_mlp.proj{suffix}"));
+        let (gate, proj) = (copy_name(&format!("{base}.img_mlp.gate_layer{suffix}")).into_owned(), copy_name(&format!("{base}.img_mlp.proj{suffix}")).into_owned());
         let rows = t.shape.first().copied().unwrap_or(0);
         let split_rows = matches!(role, Role::Up | Role::Dora) && rows >= 2 && rows % 2 == 0 && up_rows.get(module) == Some(&rows) && len % rows == 0;
         if split_rows {
@@ -370,6 +387,22 @@ pub struct AddStatus {
     /// The LoRA's id once it is loaded.
     pub added: Option<String>,
     pub error: Option<String>,
+}
+
+/// Rewrites copies made before Kokon renamed PEFT's prefix (see the module docs), in place.
+/// Errors are logged: the LoRA then fails as before, with the engine's message.
+pub fn upgrade_copies(cfg: &AppConfig) {
+    let _lock = LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
+    for l in &cfg.loras {
+        let path = entry_path(cfg, l);
+        let Ok(st) = read_header(&path) else { continue };
+        if st.tensors.iter().any(|t| copy_name(&t.name) != t.name.as_str()) {
+            match prepare(&path, &path) {
+                Ok(()) => tracing::info!("LoRA {}: PEFT names renamed for the engine", l.id),
+                Err(e) => tracing::warn!("LoRA {}: could not rename its PEFT names: {}", l.id, e.message),
+            }
+        }
+    }
 }
 
 /// A free id (= file stem in the LoRA folder) for a file named `stem`.
@@ -587,6 +620,33 @@ mod tests {
         let dest = dir.path().join("b.safetensors");
         prepare(&src, &dest).unwrap();
         assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&dest).unwrap());
+    }
+
+    #[test]
+    fn peft_names_become_names_the_engine_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("peft.safetensors");
+        // As the Krea 2 Realism LoRA names them (krea-2-trainer, PEFT).
+        write_lora(&src, &[("base_model.model.transformer_blocks.1.attn.to_q.lora_A.weight", &[2, 8]), ("base_model.model.transformer_blocks.1.attn.to_q.lora_B.weight", &[8, 2])], serde_json::json!({ "lora_alpha": "2" }));
+        assert_eq!(check(&src, &model()).unwrap().matched, 1);
+        let dest = dir.path().join("copy.safetensors");
+        prepare(&src, &dest).unwrap();
+        let copy = read_header(&dest).unwrap();
+        let mut names: Vec<&str> = copy.tensors.iter().map(|t| t.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["diffusion_model.transformer_blocks.1.attn.to_q.lora_A.weight", "diffusion_model.transformer_blocks.1.attn.to_q.lora_B.weight"]);
+        assert_eq!(copy.meta["lora_alpha"], "2", "metadata kept");
+        assert_eq!(check(&dest, &model()).unwrap().matched, 1, "the copy still fits");
+        // Copies made before are rewritten in place; a second pass changes nothing.
+        let mut cfg = AppConfig { sdcpp_dir: dir.path().to_path_buf(), ..AppConfig::default() };
+        std::fs::create_dir_all(cfg.lora_dir()).unwrap();
+        std::fs::copy(&src, cfg.lora_dir().join("old.safetensors")).unwrap();
+        cfg.loras = vec![LoraEntry { id: "old".into(), ..LoraEntry::default() }];
+        upgrade_copies(&cfg);
+        let upgraded = std::fs::read(cfg.lora_dir().join("old.safetensors")).unwrap();
+        assert_eq!(upgraded, std::fs::read(&dest).unwrap());
+        upgrade_copies(&cfg);
+        assert_eq!(std::fs::read(cfg.lora_dir().join("old.safetensors")).unwrap(), upgraded);
     }
 
     #[test]

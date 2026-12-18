@@ -373,6 +373,8 @@ impl Engine {
         }
         let private_store = Arc::new(Store::open_in_memory(&private_dir)?);
         let (events, _) = broadcast::channel(512);
+        // LoRA copies made before a fix to how Kokon writes them (once; a header read otherwise).
+        lora::upgrade_copies(&cfg);
         Ok(Arc::new(Self {
             cfg: RwLock::new(cfg),
             server: ServerManager::new(data_dir.to_path_buf()),
