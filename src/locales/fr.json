@@ -1632,5 +1632,8 @@
   "skills.remove": "Retirer la skill",
   "skills.reading": "Lecture…",
   "skills.attached": "Skill « {name} » jointe",
-  "skills.size": "{chars} caractères"
+  "skills.size": "{chars} caractères",
+  "settings.steps": "Étapes",
+  "settings.stepsHelp": "Le nombre d'étapes de chaque modèle par image. Plus d'étapes peuvent ajouter du détail, et chaque image prend plus de temps en proportion. Les modèles Turbo sont faits pour leur propre nombre : comparez avant d'en garder un autre. Laissez le champ vide pour le nombre du modèle.",
+  "settings.stepsOwn": "{n} (le sien)"
 }

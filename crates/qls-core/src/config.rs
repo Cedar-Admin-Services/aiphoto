@@ -184,6 +184,21 @@ pub enum Schedule {
         std: f64,
         alpha: f64,
     },
+    /// Qwen-Image 2.1 Turbo at another step count (Settings → Models): its 8-step curve
+    /// resampled (`planner::TURBO_SIGMAS`, linear between its points).
+    QwenTurboSteps { steps: u32 },
+}
+
+impl Schedule {
+    /// The same schedule with `steps` steps.
+    pub fn with_steps(&self, steps: u32) -> Self {
+        match self.clone() {
+            Self::QwenTurbo | Self::QwenTurboSteps { .. } => Self::QwenTurboSteps { steps },
+            Self::QwenBase { .. } => Self::QwenBase { steps },
+            Self::FlowShift { mu, .. } => Self::FlowShift { steps, mu },
+            Self::LogitNormal { mu, std, alpha, .. } => Self::LogitNormal { steps, mu, std, alpha },
+        }
+    }
 }
 
 /// Per-model planning settings. Sampling is fixed by the model: `schedule`, at CFG 1.
@@ -312,7 +327,13 @@ pub struct ModelProfile {
     pub links: Vec<String>,
     pub recommended_settings: RecommendedSettings,
     pub capabilities: ProfileCapabilities,
+    /// Steps chosen in Settings → Models; None: the model's own ([`RecommendedSettings::schedule`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
 }
+
+/// The step counts Settings accepts.
+pub const STEPS_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
 
 impl Default for ModelProfile {
     fn default() -> Self {
@@ -341,7 +362,18 @@ impl ModelProfile {
             links: vec![],
             recommended_settings: RecommendedSettings::default(),
             capabilities: ProfileCapabilities::default(),
+            steps: None,
         }
+    }
+
+    /// What jobs with this model are planned with: its settings, with the steps chosen in
+    /// Settings when there are some.
+    pub fn settings(&self) -> RecommendedSettings {
+        let mut s = self.recommended_settings.clone();
+        if let Some(n) = self.steps.filter(|n| STEPS_RANGE.contains(n) && *n != s.schedule.steps()) {
+            s.schedule = s.schedule.with_steps(n);
+        }
+        s
     }
 
     /// (label, path, required) for every model file.
@@ -821,6 +853,7 @@ impl AppConfig {
         self.enhancer_models.retain(|id, p| !p.is_empty() && families.contains_key(id));
         for p in &mut self.profiles {
             p.source = if p.id == OFFICIAL_PROFILE_ID { ProfileSource::Official } else { ProfileSource::User };
+            p.steps = p.steps.filter(|n| STEPS_RANGE.contains(n));
             if p.model.trim().is_empty() {
                 p.model = QWEN_IMAGE_21.into();
             }
@@ -848,6 +881,7 @@ impl AppConfig {
                 official.recommended_settings = p.recommended_settings.clone();
                 official.backend_args = p.backend_args.clone();
                 official.capabilities = p.capabilities.clone();
+                official.steps = p.steps;
                 *p = official;
             }
             None => {
@@ -1204,7 +1238,9 @@ mod tests {
 
     #[test]
     fn enhancer_prompts_default_blank_and_are_capped() {
-        let mut c = AppConfig::default();
+        // No skills: a folder of its own, not the user's.
+        let d = tempfile::tempdir().unwrap();
+        let mut c = AppConfig { sdcpp_dir: d.path().to_path_buf(), ..AppConfig::default() };
         assert!(c.enhancer_t2i_prompt.is_empty() && c.enhancer_edit_prompt.is_empty(), "built-in by default");
         // Older settings files have no such keys.
         let old: AppConfig = serde_json::from_str(r#"{"schemaVersion":9}"#).unwrap();
@@ -1236,7 +1272,8 @@ mod tests {
     #[test]
     fn each_model_has_its_own_prompt_plus_instructions() {
         use crate::planner::ResolvedMode::{Compose, Edit, Generate};
-        let mut c = AppConfig::default();
+        let d = tempfile::tempdir().unwrap();
+        let mut c = AppConfig { sdcpp_dir: d.path().to_path_buf(), ..AppConfig::default() };
         c.normalize();
         let qwen = c.profile().clone();
         c.profiles.push(ModelProfile { id: "hf-i".into(), model: IDEOGRAM_46.into(), ..qwen.clone() });
@@ -1532,6 +1569,31 @@ mod tests {
         // A tile size chosen after the change is kept.
         std::fs::write(&p, r#"{"schemaVersion":8,"upscaleTileSize":512}"#).unwrap();
         assert_eq!(AppConfig::load_from(&p).upscale_tile_size, 512);
+    }
+
+    #[test]
+    fn each_model_can_have_its_own_steps() {
+        let mut c = AppConfig::default();
+        let qwen = c.profiles[0].clone();
+        c.profiles.push(ModelProfile { id: "hf-i".into(), model: IDEOGRAM_46.into(), steps: Some(20), ..qwen.clone() });
+        c.profiles.push(ModelProfile { id: "hf-k".into(), model: KREA_2.into(), steps: Some(0), ..qwen.clone() });
+        let i = c.profiles.iter().position(|p| p.id == qwen.id).unwrap();
+        c.profiles[i].steps = Some(12);
+        c.normalize();
+        let by = |c: &AppConfig, id: &str| c.profiles.iter().find(|p| p.id == id).unwrap().clone();
+        assert_eq!(by(&c, &qwen.id).settings().schedule, Schedule::QwenTurboSteps { steps: 12 });
+        assert_eq!(by(&c, "hf-i").settings().schedule, Schedule::LogitNormal { steps: 20, mu: 1.25, std: 2.25, alpha: 0.25 });
+        assert_eq!(by(&c, "hf-k").steps, None, "out of range: the model's own");
+        assert_eq!(by(&c, "hf-k").settings().schedule, RecommendedSettings::krea_2().schedule);
+        // The model's own count is its own schedule, unchanged; nothing stored changes.
+        let q = ModelProfile { steps: Some(8), ..by(&c, &qwen.id) };
+        assert_eq!(q.settings().schedule, Schedule::QwenTurbo);
+        assert_eq!(by(&c, "hf-i").recommended_settings, RecommendedSettings::ideogram_46());
+        let sig = Schedule::QwenTurboSteps { steps: 12 }.sigmas(crate::geometry::Size::new(1024, 1024));
+        assert_eq!((sig.len(), sig[0], *sig.last().unwrap()), (13, 1.0, 0.0));
+        assert!(sig.windows(2).all(|w| w[0] > w[1]), "{sig:?}");
+        let same = Schedule::QwenTurboSteps { steps: 8 }.sigmas(crate::geometry::Size::new(1024, 1024));
+        assert!(same.iter().zip(crate::planner::TURBO_SIGMAS).all(|(a, b)| (a - b).abs() < 1e-6));
     }
 
     #[test]

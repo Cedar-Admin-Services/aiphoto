@@ -1602,5 +1602,8 @@
   "skills.remove": "移除技能",
   "skills.reading": "读取中…",
   "skills.attached": "已附加技能“{name}”",
-  "skills.size": "{chars} 个字符"
+  "skills.size": "{chars} 个字符",
+  "settings.steps": "步数",
+  "settings.stepsHelp": "每个模型生成一张图片所用的步数。步数越多可能细节越丰富，每张图片的耗时也按比例增加。Turbo 模型是为其自身的步数设计的，换用其他步数前请先对比。留空则使用模型自身的步数。",
+  "settings.stepsOwn": "{n}（默认）"
 }

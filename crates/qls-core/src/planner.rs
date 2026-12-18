@@ -785,7 +785,7 @@ impl crate::config::Schedule {
     pub fn steps(&self) -> u32 {
         match self {
             Self::QwenTurbo => TURBO_STEPS,
-            Self::QwenBase { steps } | Self::FlowShift { steps, .. } | Self::LogitNormal { steps, .. } => *steps,
+            Self::QwenTurboSteps { steps } | Self::QwenBase { steps } | Self::FlowShift { steps, .. } | Self::LogitNormal { steps, .. } => *steps,
         }
     }
 
@@ -794,7 +794,7 @@ impl crate::config::Schedule {
     /// `logit_normal` scheduler runs 4.6's values (leejet/stable-diffusion.cpp#2565).
     pub fn engine_scheduler(&self) -> Option<&'static str> {
         match self {
-            Self::QwenTurbo | Self::QwenBase { .. } | Self::FlowShift { .. } => None,
+            Self::QwenTurbo | Self::QwenTurboSteps { .. } | Self::QwenBase { .. } | Self::FlowShift { .. } => None,
             Self::LogitNormal { .. } => Some("logit_normal"),
         }
     }
@@ -802,7 +802,7 @@ impl crate::config::Schedule {
     /// The sigmas are sent to sd-server: Turbo's fixed ones. The others are the engine's own
     /// (named by [`Self::engine_scheduler`], or its default for the model).
     pub fn sends_sigmas(&self) -> bool {
-        matches!(self, Self::QwenTurbo | Self::FlowShift { .. })
+        matches!(self, Self::QwenTurbo | Self::QwenTurboSteps { .. } | Self::FlowShift { .. })
     }
 
     /// The sigmas of an image of `size`, `steps() + 1` values: Turbo's are sent to sd-server.
@@ -812,6 +812,18 @@ impl crate::config::Schedule {
     pub fn sigmas(&self, size: Size) -> Vec<f32> {
         match *self {
             Self::QwenTurbo => TURBO_SIGMAS.to_vec(),
+            Self::QwenTurboSteps { steps } => {
+                let n = steps.max(1) as usize;
+                let last = (TURBO_SIGMAS.len() - 1) as f64;
+                (0..=n)
+                    .map(|i| {
+                        let x = i as f64 / n as f64 * last;
+                        let a = (x.floor() as usize).min(TURBO_SIGMAS.len() - 2);
+                        let f = x - a as f64;
+                        (TURBO_SIGMAS[a] as f64 + (TURBO_SIGMAS[a + 1] as f64 - TURBO_SIGMAS[a] as f64) * f) as f32
+                    })
+                    .collect()
+            }
             // Not sent: the engine's resolution-shifted schedule.
             Self::QwenBase { .. } => Vec::new(),
             Self::FlowShift { steps, mu } => {

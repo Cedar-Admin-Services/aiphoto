@@ -1,7 +1,7 @@
 // Pure UI logic (unit-tested in logic.test.ts).
 
 import { formatDate, formatNumber, t } from "./i18n";
-import type { Advanced, GenerationRecord, GenerationRequest, InpaintAction, InputRecord, InstallItem, InstallStatus, JobView, LoraItem, LutInfo, MacBenchState, Mode, ModelsStatus, StatusResponse, OutpaintSpec, Plan, Quality, ResolutionMode, Size } from "./types";
+import type { Advanced, GenerationRecord, GenerationRequest, InpaintAction, InputRecord, InstallItem, InstallStatus, JobView, LoraItem, LutInfo, MacBenchState, Mode, ModelProfile, ModelsStatus, StatusResponse, OutpaintSpec, Plan, Quality, ResolutionMode, Size } from "./types";
 
 export interface Ref {
   key: string;
@@ -90,6 +90,18 @@ export const MAX_LORAS = 3;
 
 /** The LoRAs a request from this composer uses: the project's choice, else the ones on by
  * default; only loaded ones whose copy is there, at most `MAX_LORAS`. */
+/** The steps a model takes on its own (its schedule: Qwen-Image 2.1 Turbo's is a fixed 8). */
+export function modelSteps(p: Pick<ModelProfile, "recommendedSettings">): number {
+  const s = p.recommendedSettings?.schedule as { kind?: string; steps?: number } | undefined;
+  return typeof s?.steps === "number" ? s.steps : 8;
+}
+
+/** The steps typed for a model: a whole number from 1 to 100, else null (the model's own). */
+export function parseSteps(v: string): number | null {
+  const n = Number(v.trim());
+  return v.trim() && Number.isInteger(n) && n >= 1 && n <= 100 ? n : null;
+}
+
 /** The LoRAs offered with the model `model` (a profile id): its own, and those loaded before
  * LoRAs had a model. A LoRA only works with the model it was made for. */
 export function modelLoras(all: LoraItem[], model: string): LoraItem[] {

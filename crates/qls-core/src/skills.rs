@@ -33,6 +33,11 @@ pub struct Skill {
 }
 
 pub fn dir(cfg: &AppConfig) -> PathBuf {
+    // Tests never read the user's skills (a test's AppConfig::default() points at the real folder).
+    #[cfg(test)]
+    if cfg.sdcpp_dir == crate::config::default_sdcpp_dir() {
+        return std::env::temp_dir().join("kokon-tests-no-skills");
+    }
     cfg.sdcpp_dir.join("skills")
 }
 

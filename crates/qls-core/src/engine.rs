@@ -1430,7 +1430,7 @@ impl Engine {
         let mut inputs = plan_inputs(&cfg, sizes, mask, vram);
         inputs.speed_factor = self.speed_factor(&cfg);
         inputs.unified_memory = self.gpu().is_some_and(|g| g.unified);
-        planner::plan(req, &inputs, &cfg.profile().recommended_settings)
+        planner::plan(req, &inputs, &cfg.profile().settings())
     }
 
     async fn run_job(self: Arc<Self>, id: &str) -> AppResult<()> {
@@ -1494,7 +1494,7 @@ impl Engine {
         let mut plan_inputs = plan_inputs(&cfg, images.iter().map(|i| i.size()).collect(), mask_info, vram);
         plan_inputs.speed_factor = self.speed_factor(&cfg);
         plan_inputs.unified_memory = self.gpu().is_some_and(|g| g.unified);
-        let plan = planner::plan(&request, &plan_inputs, &profile.recommended_settings)?;
+        let plan = planner::plan(&request, &plan_inputs, &profile.settings())?;
         let mut seed = request.seed.unwrap_or_else(random_seed);
         let mut notes = plan.notes.clone();
         // A seed the user chose that made one of the references (see `avoid_reference_seeds`).

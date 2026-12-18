@@ -318,6 +318,8 @@ export interface ModelProfile {
   capabilities: Record<string, boolean>;
   /** Hugging Face links its files were downloaded from (a model an admin added). */
   links?: string[];
+  /** Steps chosen in Settings → Models; absent: the model's own (`modelSteps`). */
+  steps?: number | null;
 }
 
 /** Settings → Models → Add from Hugging Face (`/models/hf`). */

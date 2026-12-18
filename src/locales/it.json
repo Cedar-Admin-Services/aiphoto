@@ -1632,5 +1632,8 @@
   "skills.remove": "Rimuovi skill",
   "skills.reading": "Lettura…",
   "skills.attached": "Skill \"{name}\" allegata",
-  "skills.size": "{chars} caratteri"
+  "skills.size": "{chars} caratteri",
+  "settings.steps": "Passi",
+  "settings.stepsHelp": "Quanti passi fa ogni modello per immagine. Più passi possono aggiungere dettagli, e ogni immagine richiede più tempo in proporzione. I modelli Turbo sono fatti per il loro numero: confronta prima di tenerne un altro. Lascia il campo vuoto per il numero del modello.",
+  "settings.stepsOwn": "{n} (predefinito)"
 }

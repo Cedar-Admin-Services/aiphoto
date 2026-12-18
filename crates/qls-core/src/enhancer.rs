@@ -296,6 +296,16 @@ pub fn clean(text: &str) -> Option<String> {
     if let Some(inner) = t.strip_prefix("```").and_then(|r| r.strip_suffix("```")) {
         t = inner.trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim();
     }
+    // A skill that answers in JSON with the prompt in a field (the Qwen-Image 2.1 edit enhancer:
+    // `{"rewritten_prompt": ..., "wh_ratio": ..., "ratio_follow": ...}`): that field. A JSON
+    // caption (Ideogram) has none of these keys and stays whole.
+    if t.starts_with('{') {
+        if let Ok(serde_json::Value::Object(o)) = serde_json::from_str::<serde_json::Value>(t) {
+            if let Some(p) = ["rewritten_prompt", "prompt", "enhanced_prompt"].iter().find_map(|k| o.get(*k).and_then(|v| v.as_str())) {
+                return clean(p);
+            }
+        }
+    }
     for label in ["Prompt:", "Instruction:", "Editing instruction:", "Description:"] {
         if t.get(..label.len()).is_some_and(|head| head.eq_ignore_ascii_case(label)) {
             t = t[label.len()..].trim_start();
@@ -431,6 +441,14 @@ mod tests {
 #[cfg(test)]
 mod skill_tests {
     use super::*;
+
+    #[test]
+    fn a_skills_json_answer_gives_its_prompt() {
+        let a = "```json\n{\"rewritten_prompt\": \"Make the cat black, keep the rest.\", \"wh_ratio\": \"\", \"ratio_follow\": \"<image1>\"}\n```";
+        assert_eq!(clean(a).as_deref(), Some("Make the cat black, keep the rest."));
+        let caption = r#"{"compositional_deconstruction":{"background":"x","elements":[]}}"#;
+        assert_eq!(clean(caption).as_deref(), Some(caption), "an Ideogram caption stays whole");
+    }
 
     #[test]
     fn the_familys_skill_comes_before_the_instructions() {

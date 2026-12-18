@@ -1632,5 +1632,8 @@
   "skills.remove": "Quitar skill",
   "skills.reading": "Leyendo…",
   "skills.attached": "Skill \"{name}\" adjuntada",
-  "skills.size": "{chars} caracteres"
+  "skills.size": "{chars} caracteres",
+  "settings.steps": "Pasos",
+  "settings.stepsHelp": "Cuántos pasos da cada modelo por imagen. Más pasos pueden añadir detalle, y cada imagen tarda más en proporción. Los modelos Turbo se hicieron para su propio número: compara antes de quedarte con otro. Deja el campo vacío para el número del modelo.",
+  "settings.stepsOwn": "{n} (el suyo)"
 }

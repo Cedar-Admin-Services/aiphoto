@@ -11,7 +11,7 @@ import {
   whatsNewDue,
   macBenchProgress,
   dayGroup, isGenericName, placeInCanvas, projectTitle, typedWords, withActionVerb,
-  activeLoras, modelLoras, activeOverrides, buildRequest, composing, editing, reviewRequest, sendable, wantsPromptReview, toggleLora, MAX_LORAS, jobPercent, compareBase, composerFromRecord, diffPixels, emptyComposer, expansionPixels, expansionPreset, jobLabel, jobSecondsLeft, lutInfo, moveRef, needsPrompt, normalizeQuality, persistentAdvanced, pipelineSummary,
+  activeLoras, modelLoras, modelSteps, parseSteps, activeOverrides, buildRequest, composing, editing, reviewRequest, sendable, wantsPromptReview, toggleLora, MAX_LORAS, jobPercent, compareBase, composerFromRecord, diffPixels, emptyComposer, expansionPixels, expansionPreset, jobLabel, jobSecondsLeft, lutInfo, moveRef, needsPrompt, normalizeQuality, persistentAdvanced, pipelineSummary,
   planPipeline, remainingSeconds, sizeForWidth, timeAgo, upscaleRequest, upscaleTargets, versionLabels, type JobClock, type Ref,
   neighbourAfterRemoval, pageOutdated, previewIndex, starPromptDue, STAR_PROMPT_AFTER, formatBytes, isHfRepoLink, formatDuration, installItemShort, installItemText, installProgress, installStep, installTimeLeft, timelineLinks, undoTarget, aspectLabel, parseRatio, sizeForRatio, sizeForLongSide, expandToRatio, expandToSize, arcLayout,
   goneVersions, resultsArrived, moreLikeThisRequest, MORE_LIKE_THIS, PREVIEW_SIDE, stageFitsPreview, viewerWantsFull,
@@ -247,6 +247,13 @@ describe("LoRA", () => {
     // A project's choice keeps other models' LoRAs, but a job only gets this model's.
     expect(activeLoras({ loras: ["qwen-style", "krea-style"] }, modelLoras(mixed, "krea"))).toEqual(["krea-style"]);
     expect(activeLoras({ loras: null }, modelLoras(mixed, "qwen"))).toEqual(["qwen-style", "old"]);
+  });
+
+  it("knows each model's own steps and reads the ones typed", () => {
+    expect(modelSteps({ recommendedSettings: { schedule: { kind: "qwen_turbo" } } })).toBe(8);
+    expect(modelSteps({ recommendedSettings: { schedule: { kind: "logit_normal", steps: 12 } } })).toBe(12);
+    expect(modelSteps({ recommendedSettings: {} })).toBe(8);
+    expect([parseSteps("20"), parseSteps(" 1 "), parseSteps(""), parseSteps("0"), parseSteps("101"), parseSteps("2.5"), parseSteps("x")]).toEqual([20, 1, null, null, null, null, null]);
   });
   it("switches one on or off, at most MAX_LORAS", () => {
     expect(toggleLora({ loras: null }, all, "film")).toEqual([]);
