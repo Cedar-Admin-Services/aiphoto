@@ -522,6 +522,14 @@ pub fn request_entries(loras: &[AppliedLora]) -> Vec<crate::sdcpp::LoraParam> {
 }
 
 /// The file a LoRA entry's copy lives in.
+/// Checks Kokon's copy of `l` against the model `profile` (for moving it to that model).
+pub fn check_move(cfg: &AppConfig, l: &LoraEntry, profile: &str) -> AppResult<()> {
+    let p = cfg.profiles.iter().find(|p| p.id == profile).ok_or_else(|| AppError::new(ErrorCode::NotFound, "This model is no longer installed."))?;
+    let model = crate::modelfile::diffusion_tensor_shapes(&p.diffusion_model)
+        .map_err(|e| AppError::new(ErrorCode::InvalidInput, "Kokon needs the image model to check a LoRA, and couldn't read it.").detail(format!("{}: {e}", p.diffusion_model.display())))?;
+    check_for(&entry_path(cfg, l), &model, &p.display_name).map(|_| ())
+}
+
 pub fn entry_path(cfg: &AppConfig, l: &LoraEntry) -> PathBuf {
     cfg.lora_dir().join(l.file_name())
 }

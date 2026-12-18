@@ -65,6 +65,8 @@ pub struct LoraPatch {
     pub weight: Option<f32>,
     pub trigger_words: Option<String>,
     pub on_by_default: Option<bool>,
+    /// Another model (profile id) for it: checked like an added LoRA.
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -547,6 +549,10 @@ impl Engine {
         }
         if let Some(on) = patch.on_by_default {
             l.on_by_default = on;
+        }
+        if let Some(m) = patch.model.filter(|m| l.model.as_deref() != Some(m.as_str())) {
+            lora::check_move(&self.config(), l, &m)?;
+            l.model = Some(m);
         }
         let out = l.clone();
         self.set_loras(list)?;
@@ -2487,6 +2493,7 @@ mod tests {
         assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&src).unwrap());
         e.update_lora("my-style", LoraPatch { weight: Some(0.75), trigger_words: Some(" grainscape ".into()), on_by_default: Some(true), ..Default::default() }).unwrap();
         assert!(e.update_lora("my-style", LoraPatch { weight: Some(3.0), ..Default::default() }).is_err());
+        assert!(e.update_lora("my-style", LoraPatch { model: Some("not-installed".into()), ..Default::default() }).unwrap_err().message.contains("no longer installed"));
         // Loading the same file again keeps its settings.
         assert_eq!(e.add_lora(&src, None, None).unwrap().weight, 0.75);
         assert_eq!(e.loras().len(), 1);
