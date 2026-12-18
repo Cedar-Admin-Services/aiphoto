@@ -7,7 +7,7 @@ import { AccountSettings, UsersSettings } from "./Users";
 import { native } from "../lib/native";
 import { inBrowser } from "../lib/platform";
 import { chooseModel, getState, refreshStatus, setState, startTour, toastError, toastInfo, useStore } from "../lib/store";
-import { formatBytes, macBenchProgress, modelSteps, parseSteps } from "../lib/logic";
+import { formatBytes, macBenchProgress } from "../lib/logic";
 import { setThemeChoice, themeChoice, type ThemeChoice } from "../lib/theme";
 import { LANGUAGES, langChoice, setLangChoice, systemLang, t, type LangChoice } from "../lib/i18n";
 import { LoraSettings } from "./LoraSettings";
@@ -226,34 +226,6 @@ function Diagnostics() {
       </div>
       <pre className="diag">{text ?? t("settings.collecting")}</pre>
     </>
-  );
-}
-
-/** Steps for one model: empty is the model's own count (shown as the placeholder). */
-function StepsField(props: { value: number | null; own: number; onChange: (steps: number | null) => void }) {
-  const [v, setV] = useState(props.value?.toString() ?? "");
-  useEffect(() => setV(props.value?.toString() ?? ""), [props.value]);
-  const commit = () => {
-    const n = parseSteps(v);
-    const steps = n === props.own ? null : n;
-    setV(steps?.toString() ?? "");
-    if (steps !== props.value) props.onChange(steps);
-  };
-  return (
-    <input
-      className="input steps-input"
-      type="number"
-      min={1}
-      max={100}
-      step={1}
-      inputMode="numeric"
-      aria-label={t("settings.steps")}
-      placeholder={t("settings.stepsOwn", { n: props.own })}
-      value={v}
-      onChange={(e) => setV(e.target.value)}
-      onBlur={commit}
-      onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-    />
   );
 }
 
@@ -644,22 +616,6 @@ export function Settings() {
                   setTab("lora");
                 }}
               />
-              <div className="setting-card" id="settings-steps">
-                <div className="setting-card-text">
-                  <strong>{t("settings.steps")}</strong>
-                  <span className="muted">{t("settings.stepsHelp")}</span>
-                </div>
-                {cfg.profiles.map((p) => (
-                  <label className="field-row" key={p.id}>
-                    <span>{p.displayName}</span>
-                    <StepsField
-                      value={p.steps ?? null}
-                      own={modelSteps(p)}
-                      onChange={(steps) => set({ profiles: cfg.profiles.map((q) => (q.id === p.id ? { ...q, steps } : q)) })}
-                    />
-                  </label>
-                ))}
-              </div>
               <UpscalerControls
                 model={cfg.upscalerModel}
                 blend={cfg.upscaleBlend}

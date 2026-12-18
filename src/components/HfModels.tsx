@@ -2,12 +2,41 @@ import { useEffect, useRef, useState } from "react";
 import { Download, KeyRound, Layers, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import { t } from "../lib/i18n";
-import { formatBytes, isHfRepoLink } from "../lib/logic";
+import { formatBytes, isHfRepoLink, modelSteps, parseSteps } from "../lib/logic";
 import { refreshLoras, toastError, toastInfo, useStore } from "../lib/store";
 import type { HfAddStatus, InstallStatus, ModelProfile } from "../lib/types";
 
 /** Settings → Models (admins): models added from Hugging Face links, offered to every user.
  * `onChanged` reloads the model list after one is added or removed. */
+/** Steps for one model: empty is the model's own count (shown as the placeholder). */
+export function StepsField(props: { value: number | null; own: number; onChange: (steps: number | null) => void }) {
+  const [v, setV] = useState(props.value?.toString() ?? "");
+  useEffect(() => setV(props.value?.toString() ?? ""), [props.value]);
+  const commit = () => {
+    const n = parseSteps(v);
+    const steps = n === props.own ? null : n;
+    setV(steps?.toString() ?? "");
+    if (steps !== props.value) props.onChange(steps);
+  };
+  return (
+    <input
+      className="input steps-input"
+      type="number"
+      min={1}
+      max={100}
+      step={1}
+      inputMode="numeric"
+      aria-label={t("settings.steps")}
+      title={t("settings.stepsHelp")}
+      placeholder={t("settings.stepsOwn", { n: props.own })}
+      value={v}
+      onChange={(e) => setV(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+    />
+  );
+}
+
 export function HfModels({ profiles, onChanged, onLoras }: { profiles: ModelProfile[]; onChanged: () => void; onLoras: (id: string) => void }) {
   const loras = useStore((s) => s.loras);
   const [name, setName] = useState("");
@@ -113,6 +142,18 @@ export function HfModels({ profiles, onChanged, onLoras }: { profiles: ModelProf
     }
   };
 
+  // Saved at once, on top of the stored settings (like the LoRA list), not with Save.
+  const saveSteps = async (id: string, steps: number | null) => {
+    try {
+      const c = await api.config();
+      await api.saveConfig({ ...c, profiles: c.profiles.map((q) => (q.id === id ? { ...q, steps } : q)) });
+      toastInfo(t("settings.stepsSaved"));
+    } catch (e) {
+      toastError(e);
+    }
+    onChanged();
+  };
+
   const total = install?.items.reduce((a, i) => a + i.size, 0) ?? 0;
   const received = install?.items.reduce((a, i) => a + i.received, 0) ?? 0;
   const adding = status?.name ?? "";
@@ -140,6 +181,10 @@ export function HfModels({ profiles, onChanged, onLoras }: { profiles: ModelProf
           {added.map((p) => (
             <li key={p.id}>
               <span className="hf-name">{p.displayName}</span>
+              <span className="hf-steps">
+                <span className="muted">{t("settings.steps")}</span>
+                <StepsField value={p.steps ?? null} own={modelSteps(p)} onChange={(steps) => saveSteps(p.id, steps)} />
+              </span>
               <button className="btn" onClick={() => onLoras(p.id)}>
                 <Layers size={14} /> {t("hf.loras", { count: loras.filter((l) => l.model === p.id).length })}
               </button>
