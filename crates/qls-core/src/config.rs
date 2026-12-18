@@ -192,8 +192,14 @@ pub enum Schedule {
 impl Schedule {
     /// The same schedule with `steps` steps.
     pub fn with_steps(&self, steps: u32) -> Self {
+        /// At or below this, the full Qwen model takes Turbo's spacing.
+        const FEW_STEPS: u32 = 12;
         match self.clone() {
             Self::QwenTurbo | Self::QwenTurboSteps { .. } => Self::QwenTurboSteps { steps },
+            // Few steps on the full model means a speed LoRA (4-, 6-, 8-step), trained on
+            // Turbo's spacing: the engine's own 40-step spacing cut to 6 doubled and ghosted
+            // shapes (viggle turbo 6-step LoRA, RTX 5080).
+            Self::QwenBase { .. } if steps <= FEW_STEPS => Self::QwenTurboSteps { steps },
             Self::QwenBase { .. } => Self::QwenBase { steps },
             Self::FlowShift { mu, .. } => Self::FlowShift { steps, mu },
             Self::LogitNormal { mu, std, alpha, .. } => Self::LogitNormal { steps, mu, std, alpha },
@@ -1594,6 +1600,8 @@ mod tests {
         assert!(sig.windows(2).all(|w| w[0] > w[1]), "{sig:?}");
         let same = Schedule::QwenTurboSteps { steps: 8 }.sigmas(crate::geometry::Size::new(1024, 1024));
         assert!(same.iter().zip(crate::planner::TURBO_SIGMAS).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert_eq!(Schedule::QwenBase { steps: 40 }.with_steps(6), Schedule::QwenTurboSteps { steps: 6 });
+        assert_eq!(Schedule::QwenBase { steps: 40 }.with_steps(20), Schedule::QwenBase { steps: 20 });
     }
 
     #[test]
