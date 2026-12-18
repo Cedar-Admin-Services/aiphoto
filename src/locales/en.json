@@ -1635,6 +1635,5 @@
   "skills.size": "{chars} characters",
   "settings.steps": "Steps",
   "settings.stepsHelp": "How many steps each model takes per image. More steps can add detail, and each image takes longer in proportion. Turbo models were made for their own number, so compare before keeping another. Leave a field empty for the model's own.",
-  "settings.stepsOwn": "{n} (its own)",
   "settings.stepsSaved": "Steps saved"
 }

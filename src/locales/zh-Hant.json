@@ -1605,6 +1605,5 @@
   "skills.size": "{chars} 個字元",
   "settings.steps": "步數",
   "settings.stepsHelp": "每個模型產生一張圖片所用的步數。步數越多可能細節越豐富，每張圖片的耗時也按比例增加。Turbo 模型是為其自身的步數設計的，改用其他步數前請先比較。留空則使用模型自身的步數。",
-  "settings.stepsOwn": "{n}（預設）",
   "settings.stepsSaved": "步數已儲存"
 }

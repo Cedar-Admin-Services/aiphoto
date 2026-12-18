@@ -28,7 +28,7 @@ export function StepsField(props: { value: number | null; own: number; onChange:
       inputMode="numeric"
       aria-label={t("settings.steps")}
       title={t("settings.stepsHelp")}
-      placeholder={t("settings.stepsOwn", { n: props.own })}
+      placeholder={String(props.own)}
       value={v}
       onChange={(e) => setV(e.target.value)}
       onBlur={commit}
@@ -188,8 +188,8 @@ export function HfModels({ profiles, onChanged, onLoras }: { profiles: ModelProf
               <button className="btn" onClick={() => onLoras(p.id)}>
                 <Layers size={14} /> {t("hf.loras", { count: loras.filter((l) => l.model === p.id).length })}
               </button>
-              <button className="btn" disabled={busy} onClick={() => remove(p)}>
-                <Trash2 size={14} /> {t("common.remove")}
+              <button className="icon-btn" disabled={busy} onClick={() => remove(p)} aria-label={t("common.remove")} title={t("common.remove")}>
+                <Trash2 size={16} />
               </button>
             </li>
           ))}
