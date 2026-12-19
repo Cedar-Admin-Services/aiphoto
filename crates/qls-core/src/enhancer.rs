@@ -269,10 +269,15 @@ pub const BUILTIN_WITH_SKILL: bool = false;
 /// [`BUILTIN_WITH_SKILL`]); `builtin` when the family has no skill.
 pub fn skill_or(cfg: &AppConfig, family: &str, builtin: &str) -> String {
     match crate::skills::text(cfg, family) {
-        Some(skill) if !BUILTIN_WITH_SKILL => skill.trim().to_string(),
+        Some(skill) if !BUILTIN_WITH_SKILL => format!("{}\n\n{SKILL_SEPARATOR}{ANSWER_RULE}", skill.trim()),
         _ => with_skill(cfg, family, builtin),
     }
 }
+
+/// The one rule kept with a skill alone: the form of the answer. A skill written for people
+/// (Krea 2's) made the writer answer like a chat: three prompts, headings and hosted settings,
+/// all sent to the image model (2026-12-19).
+pub const ANSWER_RULE: &str = "Write the one prompt the image model gets for the user's message below: a new image, or an edit of the image(s) shown. Reply with that prompt only, in the form the guide asks for (plain text, or its JSON): no title, alternatives, explanations, notes or settings.";
 
 /// Kokon's own instructions are off for `family` ([`BUILTIN_WITH_SKILL`]): Detailed adds none.
 pub fn skill_only(cfg: &AppConfig, family: &str) -> bool {
@@ -526,9 +531,10 @@ mod skill_tests {
         crate::skills::attach(&cfg, &family, "SKILL.md", b"# Guide\nUse short sentences.").unwrap();
         // Kokon's own instructions are off: the skill alone, for every mode and the area.
         assert!(skill_only(&cfg, &family));
-        assert_eq!(system_prompt(&cfg, ResolvedMode::Generate), "# Guide\nUse short sentences.");
-        assert_eq!(system_prompt(&cfg, ResolvedMode::Edit), "# Guide\nUse short sentences.");
-        assert_eq!(skill_or(&cfg, &family, AREA_SYSTEM_PROMPT), "# Guide\nUse short sentences.");
+        let alone = format!("# Guide\nUse short sentences.\n\n{SKILL_SEPARATOR}{ANSWER_RULE}");
+        assert_eq!(system_prompt(&cfg, ResolvedMode::Generate), alone);
+        assert_eq!(system_prompt(&cfg, ResolvedMode::Edit), alone);
+        assert_eq!(skill_or(&cfg, &family, AREA_SYSTEM_PROMPT), alone);
         // The user's own instructions stay, after the skill.
         cfg.enhancer_edit_prompt = "Jewelry retouch rules.".into();
         assert_eq!(system_prompt(&cfg, ResolvedMode::Edit), format!("# Guide\nUse short sentences.\n\n{SKILL_SEPARATOR}Jewelry retouch rules."));
