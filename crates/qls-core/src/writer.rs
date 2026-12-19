@@ -303,10 +303,12 @@ async fn stop(slot: &mut Option<Running>) {
 
 /// llama-server's arguments. The weights stay in RAM (`-ngl 0`): the image model keeps the GPU.
 /// With `gpu` the vision encoder and the reading of long prompts (a skill, an image) still use
-/// it, about 1.1 GB, as llama.cpp does by default; without, the GPU is hidden from it. Measured
-/// with Qwen3-VL 4B standing in (RTX 5080, Ryzen 5 9600X, 2026-12-18), a 5 900-token skill:
-/// read in 2.4 s with the GPU, 26.8 s without; an image (1 050 tokens) 1.4 s / 13.7 s; writing
-/// about 12 tokens a second either way; once cached, a skill takes 0.3 s.
+/// it, as llama.cpp does by default; without, the GPU is hidden from it. Measured with
+/// Qwen4-35B-A3B Q4_K_M (34 GiB in RAM, mmproj F16) on an RTX 5080 and Ryzen 5 9600X,
+/// 2026-12-19: about 2 GB of GPU memory; a 4 550-token skill read in 10.5 s, then cached
+/// (0.1 s); an image (2 100 tokens) 5.1 s; writing 17.8 tokens a second. `-ngl 99 --cpu-moe`
+/// (only the experts in RAM) writes 54 tokens a second and reads a skill in 7.5 s, but holds
+/// about 4.5 GB of GPU memory for as long as the writer stays loaded: image sizes would shrink.
 fn args(l: &Launch, port: u16) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "--host".into(),
