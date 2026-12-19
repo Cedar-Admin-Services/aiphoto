@@ -1594,7 +1594,7 @@
   "queue.cancelConfirm": "取消 {name} 的图片？",
   "sidebar.projectOf": "{name} 的项目",
   "skills.title": "Prompt+ 技能",
-  "skills.intro": "技能是为某一类模型编写提示词的指南，例如 SKILL.md 文件或 .skill 包。Prompt+ 在处理该类模型的每个请求前都会读取它。",
+  "skills.intro": "技能是为某一类模型编写提示词的指南，例如 SKILL.md 文件或 .skill 包。对该类模型，Prompt+ 按技能编写，不再使用内置说明。",
   "skills.none": "没有技能：Prompt+ 使用内置说明。",
   "skills.notInstalled": "未安装",
   "skills.attach": "附加技能",

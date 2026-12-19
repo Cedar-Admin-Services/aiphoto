@@ -682,6 +682,14 @@ impl Engine {
         if self.store.get_generation(id).is_err() && self.private_store.get_generation(id).is_ok() { &self.private_store } else { &self.store }
     }
 
+    /// The prompt the image a request edits was made from (its gallery record: image 1, or the
+    /// version it continues), for Prompt+ ([`enhancer::source_text`]).
+    fn source_prompt(&self, req: &GenerationRequest) -> Option<String> {
+        let id = req.images.first().and_then(|s| s.strip_prefix("gen:")).or(req.parent_id.as_deref())?;
+        let rec = self.gen_store(id).get_generation(id).ok()?;
+        enhancer::source_text(&rec.prompt, rec.original_prompt.as_deref())
+    }
+
     /// The store holding input `id` (see [`Self::gen_store`]).
     pub fn input_store(&self, id: &str) -> &Arc<Store> {
         if self.store.get_input(id).is_err() && self.private_store.get_input(id).is_ok() { &self.private_store } else { &self.store }
@@ -1609,11 +1617,21 @@ impl Engine {
             if request.enhance && enhancer::applies_to(plan.mode, plan.marks) {
                 // A painted area or an expansion: Prompt+ writes what goes there, from its own view,
                 // and Kokon's instruction is kept round it.
+                // The edited image's own prompt goes with the user's words, as background.
+                let source = self.source_prompt(&request);
+                if let Some(s) = &source {
+                    tracing::info!("prompt enhancer: the edited image was made from {:?}", s.chars().take(80).collect::<String>());
+                }
                 if let Some(v) = &view {
-                    let req = match &v.kind {
+                    let mut req = match &v.kind {
                         pipeline::EnhancerKind::Area { action, color, .. } => enhancer::area_request(*action, color, &request.prompt, v.image.clone(), seed),
                         pipeline::EnhancerKind::Expand { sides } => enhancer::expand_request(sides, &request.prompt, v.image.clone(), seed),
                     };
+                    // The model family's skill instead of Kokon's instructions for the area (see BUILTIN_WITH_SKILL).
+                    req.system_prompt = enhancer::skill_or(&cfg, &cfg.profile().model, &req.system_prompt);
+                    if let Some(s) = &source {
+                        req.prompt = format!("{}\nThe image was made from this prompt (background only): \"{s}\"", req.prompt);
+                    }
                     enhanced = self.enhance_prompt(id, &client, &caps, &cfg, plan.mode, &request.prompt, &[], seed, Some(req), request.enhance_detail, None).await?;
                     if let Some(text) = &enhanced {
                         sd_req.prompt = v.prompt(&plan, text);
@@ -1623,7 +1641,9 @@ impl Engine {
                     let as_mode = if plan.marks { ResolvedMode::Edit } else { plan.mode };
                     // A new Ideogram image from one reference: its layout, as boxes (ideogram.rs).
                     let layout = (as_mode == ResolvedMode::Compose && plan.prompt_style == crate::config::PromptStyle::Ideogram && sd_req.ref_images.len() == 1).then_some(plan.output);
-                    enhanced = self.enhance_prompt(id, &client, &caps, &cfg, as_mode, &request.prompt, &sd_req.ref_images, seed, None, request.enhance_detail, layout).await?;
+                    // An edit gets the image's own prompt as background; a new image does not.
+                    let words = if matches!(as_mode, ResolvedMode::Edit | ResolvedMode::MultiReference) { enhancer::with_source(&request.prompt, source.as_deref()) } else { request.prompt.clone() };
+                    enhanced = self.enhance_prompt(id, &client, &caps, &cfg, as_mode, &words, &sd_req.ref_images, seed, None, request.enhance_detail, layout).await?;
                     if let Some(text) = enhanced.as_deref().filter(|t| layout.is_some() && crate::ideogram::is_layout_caption(t)) {
                         // The caption carries the reference's layout; Ideogram draws it anew.
                         sd_req.prompt = text.to_string();
@@ -1956,7 +1976,8 @@ impl Engine {
         } else {
             enhancer::request(cfg, mode, prompt, images.to_vec(), seed)
         };
-        let req = if detail { enhancer::detailed(req, mode) } else { req };
+        // Detailed is Kokon's own instruction too: off when a skill guides alone.
+        let req = if detail && !enhancer::skill_only(cfg, &cfg.profile().model) { enhancer::detailed(req, mode) } else { req };
         let mut text = String::new();
         let mut last_emit = Instant::now();
         let on_delta = |d: &str| {

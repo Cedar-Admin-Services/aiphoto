@@ -1624,7 +1624,7 @@
   "queue.cancelConfirm": "Cancel {name}'s image?",
   "sidebar.projectOf": "{name}'s project",
   "skills.title": "Prompt+ skills",
-  "skills.intro": "A skill is a guide to writing prompts for one family of models, such as a SKILL.md file or a .skill package. Prompt+ reads it before every request for that family.",
+  "skills.intro": "A skill is a guide to writing prompts for one family of models, such as a SKILL.md file or a .skill package. For that family, Prompt+ follows the skill instead of its built-in instructions.",
   "skills.none": "No skill: Prompt+ uses its built-in instructions.",
   "skills.notInstalled": "Not installed",
   "skills.attach": "Attach a skill",

@@ -1624,7 +1624,7 @@
   "queue.cancelConfirm": "¿Cancelar la imagen de {name}?",
   "sidebar.projectOf": "Proyecto de {name}",
   "skills.title": "Skills de Prompt+",
-  "skills.intro": "Una skill es una guía para escribir prompts para una familia de modelos, por ejemplo un archivo SKILL.md o un paquete .skill. Prompt+ la lee antes de cada petición para esa familia.",
+  "skills.intro": "Una skill es una guía para escribir prompts para una familia de modelos, como un archivo SKILL.md o un paquete .skill. Para esa familia, Prompt+ sigue la skill en lugar de sus instrucciones integradas.",
   "skills.none": "Sin skill: Prompt+ usa sus instrucciones integradas.",
   "skills.notInstalled": "No instalado",
   "skills.attach": "Adjuntar una skill",

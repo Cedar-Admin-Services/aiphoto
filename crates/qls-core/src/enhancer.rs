@@ -127,9 +127,10 @@ const DETAIL_MAX_TOKENS: u32 = 1024;
 /// A Prompt+ request made "Detailed": its system prompt ends with the length and context of the
 /// kind it is (a new image, an edit, a painted area, an expansion), and longer texts are allowed.
 pub fn detailed(mut req: TextGenRequest, mode: ResolvedMode) -> TextGenRequest {
-    let add = if req.system_prompt == AREA_SYSTEM_PROMPT {
+    // A skill may stand in front of Kokon's own instructions (see `with_skill`).
+    let add = if req.system_prompt.ends_with(AREA_SYSTEM_PROMPT) {
         DETAIL_AREA
-    } else if req.system_prompt == EXPAND_SYSTEM_PROMPT {
+    } else if req.system_prompt.ends_with(EXPAND_SYSTEM_PROMPT) {
         DETAIL_EXPAND
     } else if matches!(mode, ResolvedMode::Generate | ResolvedMode::Compose) {
         DETAIL_SCENE
@@ -206,6 +207,33 @@ pub fn expand_request(sides: &str, prompt: &str, image: String, seed: i64) -> Te
     }
 }
 
+/// Longest original prompt given as background (characters): a long caption is cut.
+const MAX_SOURCE_CHARS: usize = 1500;
+
+/// What an edited image was made from, as background for Prompt+: the user's own words when
+/// Prompt+ rewrote them, else the prompt; a JSON caption (Ideogram) gives its one-sentence
+/// summary. None when there is nothing readable.
+pub fn source_text(prompt: &str, original: Option<&str>) -> Option<String> {
+    let p = original.map(str::trim).filter(|o| !o.is_empty()).unwrap_or(prompt.trim());
+    let text = if p.starts_with('{') {
+        let v: serde_json::Value = serde_json::from_str(p).ok()?;
+        let line = v.get("high_level_description").or_else(|| v.pointer("/instruction_caption/high_level_instruction"))?;
+        line.as_str()?.trim().to_string()
+    } else {
+        p.to_string()
+    };
+    (!text.is_empty()).then(|| text.chars().take(MAX_SOURCE_CHARS).collect())
+}
+
+/// `request` (the user's words for an edit) with the edited image's own prompt before it, as
+/// background only.
+pub fn with_source(request: &str, source: Option<&str>) -> String {
+    match source {
+        Some(s) => format!("Background only, not part of the request: the image was made from this prompt: \"{s}\"\nThe user's request: {}", request.trim()),
+        None => request.to_string(),
+    }
+}
+
 /// The built-in system prompt for `mode` with a model of `family` (`ModelProfile::model`).
 pub fn builtin(family: &str, mode: ResolvedMode) -> &'static str {
     match (family, mode) {
@@ -226,8 +254,29 @@ pub fn system_prompt(cfg: &AppConfig, mode: ResolvedMode) -> String {
         ResolvedMode::Compose => (mine.map(|p| &p.compose), &cfg.enhancer_compose_prompt),
         _ => (mine.map(|p| &p.edit), &cfg.enhancer_edit_prompt),
     };
-    let task = [own.map_or("", |s| s.trim()), old.trim()].into_iter().find(|s| !s.is_empty()).map_or_else(|| builtin(&profile.model, mode).to_string(), str::to_string);
-    with_skill(cfg, &profile.model, &task)
+    match [own.map_or("", |s| s.trim()), old.trim()].into_iter().find(|s| !s.is_empty()) {
+        // The user's own instructions stay after the skill.
+        Some(task) => with_skill(cfg, &profile.model, task),
+        None => skill_or(cfg, &profile.model, builtin(&profile.model, mode)),
+    }
+}
+
+/// Kokon's own instructions (`builtin`, the area and expansion prompts, Detailed) are used with
+/// a skill too: off for now, the skill alone guides Prompt+.
+pub const BUILTIN_WITH_SKILL: bool = false;
+
+/// The skill attached for `family` instead of Kokon's own instructions `builtin` (see
+/// [`BUILTIN_WITH_SKILL`]); `builtin` when the family has no skill.
+pub fn skill_or(cfg: &AppConfig, family: &str, builtin: &str) -> String {
+    match crate::skills::text(cfg, family) {
+        Some(skill) if !BUILTIN_WITH_SKILL => skill.trim().to_string(),
+        _ => with_skill(cfg, family, builtin),
+    }
+}
+
+/// Kokon's own instructions are off for `family` ([`BUILTIN_WITH_SKILL`]): Detailed adds none.
+pub fn skill_only(cfg: &AppConfig, family: &str) -> bool {
+    !BUILTIN_WITH_SKILL && crate::skills::get(cfg, family).is_some()
 }
 
 /// `task` after the skill attached for `family` in Settings (see `skills.rs`): the skill first,
@@ -396,6 +445,23 @@ mod tests {
     }
 
     #[test]
+    fn the_edited_images_prompt_is_background() {
+        assert_eq!(source_text("A long caption", Some("a lighthouse")).as_deref(), Some("a lighthouse"));
+        assert_eq!(source_text("a lighthouse", Some("  ")).as_deref(), Some("a lighthouse"));
+        let cap = r#"{"high_level_description":"A cat on a wall.","compositional_deconstruction":{"background":"x","elements":[]}}"#;
+        assert_eq!(source_text(cap, None).as_deref(), Some("A cat on a wall."));
+        assert_eq!(source_text("{broken", None), None);
+        assert_eq!(source_text(" ", None), None);
+        assert_eq!(source_text(&"a".repeat(5000), None).unwrap().len(), MAX_SOURCE_CHARS);
+        assert_eq!(with_source("make it winter", None), "make it winter");
+        let w = with_source(" make it winter ", Some("a lighthouse"));
+        assert!(w.contains("\"a lighthouse\"") && w.ends_with("The user's request: make it winter"));
+        let mut skilled = area_request(InpaintAction::Remove, "cyan", "", "P".into(), 1);
+        skilled.system_prompt = format!("Skill.\n\n{SKILL_SEPARATOR}{}", skilled.system_prompt);
+        assert!(detailed(skilled, ResolvedMode::Inpaint).system_prompt.ends_with(DETAIL_AREA), "a skill in front keeps the area's detail");
+    }
+
+    #[test]
     fn area_and_expand_requests() {
         let r = area_request(InpaintAction::Remove, "magenta", "  ", "PNG".into(), 7);
         assert_eq!(r.prompt, "Line colour: magenta\nAction: remove\nStart with: Remove\nThe user's words: (none)");
@@ -454,14 +520,18 @@ mod skill_tests {
     fn the_familys_skill_comes_before_the_instructions() {
         let d = tempfile::tempdir().unwrap();
         let mut cfg = AppConfig { sdcpp_dir: d.path().to_path_buf(), ..AppConfig::default() };
-        let plain = system_prompt(&cfg, ResolvedMode::Edit);
-        crate::skills::attach(&cfg, &cfg.profile().model.clone(), "SKILL.md", b"# Guide\nUse short sentences.").unwrap();
-        let t2i = system_prompt(&cfg, ResolvedMode::Generate);
-        let edit = system_prompt(&cfg, ResolvedMode::Edit);
-        assert!(edit.starts_with("# Guide\nUse short sentences.\n\n---") && edit.ends_with(&plain));
-        // The same start for every mode: llama.cpp reads it once.
-        let shared = t2i.chars().zip(edit.chars()).take_while(|(a, b)| a == b).count();
-        assert!(shared >= "# Guide\nUse short sentences.\n\n".len() + SKILL_SEPARATOR.len());
+        let family = cfg.profile().model.clone();
+        assert!(!skill_only(&cfg, &family));
+        assert_eq!(skill_or(&cfg, &family, AREA_SYSTEM_PROMPT), AREA_SYSTEM_PROMPT, "no skill: Kokon's own");
+        crate::skills::attach(&cfg, &family, "SKILL.md", b"# Guide\nUse short sentences.").unwrap();
+        // Kokon's own instructions are off: the skill alone, for every mode and the area.
+        assert!(skill_only(&cfg, &family));
+        assert_eq!(system_prompt(&cfg, ResolvedMode::Generate), "# Guide\nUse short sentences.");
+        assert_eq!(system_prompt(&cfg, ResolvedMode::Edit), "# Guide\nUse short sentences.");
+        assert_eq!(skill_or(&cfg, &family, AREA_SYSTEM_PROMPT), "# Guide\nUse short sentences.");
+        // The user's own instructions stay, after the skill.
+        cfg.enhancer_edit_prompt = "Jewelry retouch rules.".into();
+        assert_eq!(system_prompt(&cfg, ResolvedMode::Edit), format!("# Guide\nUse short sentences.\n\n{SKILL_SEPARATOR}Jewelry retouch rules."));
         // Another family does not get it.
         cfg.profiles[0].model = crate::config::KREA_2.into();
         assert!(!system_prompt(&cfg, ResolvedMode::Edit).contains("# Guide"));
